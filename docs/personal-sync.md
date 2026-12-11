@@ -1,6 +1,6 @@
 # 自用分支维护与同步基线
 
-公开 fork 的 `main` 快进跟随上游 `t8y2/dbx:main`。自用开发、取舍、验证和打包都在长期保留的 `codex/personal-integration` 分支进行。旧私有仓库仅用于回查历史行为。
+公开 fork 的 `main` 快进跟随上游 `t8y2/dbx:main`。日常自用开发、取舍、验证和打包都在公开 fork 的 `codex/personal-integration` 分支进行。需要回查旧版本行为时，按提交或发布标签查远端私有仓库。
 
 ## 每次同步或打包
 
