@@ -381,6 +381,7 @@ test.each([false, true])("Oracle connection success only updates its current sav
       return sentConfigs.length === 1 ? firstResponse : jsonResponse({ id: config.id });
     }
     if (String(input) === "/api/connection/save") saves += 1;
+    if (String(input) === "/api/agents/installed") return jsonResponse([]);
     return jsonResponse(null);
   }) as typeof fetch;
 

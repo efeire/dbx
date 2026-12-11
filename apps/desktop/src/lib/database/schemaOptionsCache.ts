@@ -11,7 +11,6 @@ import { ref } from "vue";
  */
 export const schemaOptionsByKey = ref<Record<string, string[]>>({});
 export const loadingSchemaOptionsByKey = ref<Record<string, boolean>>({});
-export const schemaOptionRequests = new Map<string, Promise<void>>();
 export const schemaOptionMetadata = new Map<string, { selection: string | undefined; oracleMaintainedSchemas?: ReadonlySet<string>; revision: number }>();
 
 /**

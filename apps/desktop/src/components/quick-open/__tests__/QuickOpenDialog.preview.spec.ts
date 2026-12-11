@@ -322,7 +322,7 @@ describe("global search controls", () => {
     await nextTick();
     expect(host.textContent).toContain("Matching mode");
     expect(host.textContent).toContain("Show quick filters");
-    const enhanced = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("Enhanced"));
+    const enhanced = [...host.querySelectorAll<HTMLButtonElement>("[data-settings-content] button[data-slot='button']")].find((button) => button.textContent?.trim().startsWith(i18n.global.t("quickOpen.matchModeEnhanced")));
     expect(enhanced).toBeDefined();
     enhanced!.click();
     expect(mocks.saveMatchMode).toHaveBeenCalledWith("enhanced");

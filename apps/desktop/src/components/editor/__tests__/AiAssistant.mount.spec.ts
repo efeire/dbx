@@ -295,7 +295,11 @@ vi.mock("@/lib/backend/api", async (importOriginal) => {
       const names = aiAssistantMountApi.schemaNamesByDatabase?.(database) ?? aiAssistantMountApi.schemaNames;
       return Promise.resolve(names);
     },
-    listSchemaInfos: (connectionId: string, database: string) => (aiAssistantMountApi.listSchemasCalls.push({ connectionId, database }), Promise.resolve((aiAssistantMountApi.schemaNamesByDatabase?.(database) ?? aiAssistantMountApi.schemaNames).map((name) => ({ name, comment: null })))),
+    listSchemaInfos: (connectionId: string, database: string) => {
+      aiAssistantMountApi.listSchemasCalls.push({ connectionId, database });
+      const names = aiAssistantMountApi.schemaNamesByDatabase?.(database) ?? aiAssistantMountApi.schemaNames;
+      return Promise.resolve(names.map((name) => ({ name, comment: null })));
+    },
     saveConnections: () => Promise.resolve(),
     listDatabases: () => Promise.resolve(aiAssistantMountApi.databaseNames.map((name) => ({ name }))),
     // `loadDatabaseOptions`/`loadSchemaOptions` call `ensureConnected`, which
@@ -1992,7 +1996,7 @@ describe("AiAssistant mount", () => {
 
     // The editor read appdb's schemas before `reporting` was created. The
     // picker shares that cache, so the retarget starts from a stale list.
-    const appdbKey = schemaOptionsCacheKey(POSTGRES.id, "appdb", false);
+    const appdbKey = schemaOptionsCacheKey(POSTGRES.id, "appdb", true);
     schemaOptionsByKey.value[appdbKey] = ["public"];
 
     // Promote appdb to the target through the composer.

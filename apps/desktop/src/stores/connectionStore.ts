@@ -6684,7 +6684,14 @@ export const useConnectionStore = defineStore("connection", () => {
 
   async function updateConnection(
     config: ConnectionConfig,
-    options?: { preserveNavigationVisibility?: readonly ("show_system_schemas" | "visible_schemas" | "schema_visibility" | "visible_databases" | "visible_database_patterns")[]; updatedVisibleSchemaKeys?: readonly string[]; expectedFingerprint?: string; oracleModeChanged?: boolean; rememberRedisSession?: boolean; patch?: Partial<ConnectionConfig> },
+    options?: {
+      preserveNavigationVisibility?: readonly ("show_system_schemas" | "visible_schemas" | "schema_visibility" | "visible_databases" | "visible_database_patterns")[];
+      updatedVisibleSchemaKeys?: readonly string[];
+      expectedFingerprint?: string;
+      oracleModeChanged?: boolean;
+      rememberRedisSession?: boolean;
+      patch?: Partial<ConnectionConfig>;
+    },
   ) {
     config = normalizeConnection(config);
     let reloadChildren = false;
@@ -7328,7 +7335,7 @@ export const useConnectionStore = defineStore("connection", () => {
         default_schema: defaultSchema,
         visible_schemas: Object.keys(visibleSchemas).length ? visibleSchemas : undefined,
         schema_visibility: renamedVisibility,
-        edit_revision: stored?.previousEditRevision === config.edit_revision ? stored?.editRevision ?? config.edit_revision : config.edit_revision,
+        edit_revision: stored?.previousEditRevision === config.edit_revision ? (stored?.editRevision ?? config.edit_revision) : config.edit_revision,
       };
       migrateSelection();
       connections.value = connections.value.map((connection) => (connection.id === connectionId ? { ...connection, ...patch } : connection));
@@ -13518,8 +13525,9 @@ export const useConnectionStore = defineStore("connection", () => {
     currentSchema?: string,
     objectKinds: CompletionAssistantObjectKind[] = ["routine"],
     caseSensitive = false,
-    options: CompletionRequestOptions = {},
+    request: CompletionRequestOptions | CompletionRemoteObserver = {},
   ): Promise<SqlCompletionObject[]> {
+    const options = typeof request === "function" ? { onRemote: request } : request;
     const normalizedFilter = filter.trim().toLowerCase();
     const cacheFilter = caseSensitive ? filter.trim() : normalizedFilter;
     const databaseType = getConfig(connectionId)?.db_type;
@@ -13537,7 +13545,8 @@ export const useConnectionStore = defineStore("connection", () => {
         `${cacheKey}:objects:${requestRevision}`,
         async (track) => {
           await ensureConnected(connectionId);
-          const listUnfiltered = () => (isSchemaAwareDatabase(connectionId) ? listSchemaAwareCompletionObjects(connectionId, database, schema, track, options.requireComplete) : track(api.listCompletionObjects(connectionId, database, connectionDatabaseMetadataSchema(getConfig(connectionId), database, schema))));
+          const listUnfiltered = () =>
+            isSchemaAwareDatabase(connectionId) ? listSchemaAwareCompletionObjects(connectionId, database, schema, track, options.requireComplete) : track(api.listCompletionObjects(connectionId, database, connectionDatabaseMetadataSchema(getConfig(connectionId), database, schema)));
           let loadedObjects: SqlCompletionObject[];
           if (filteredRoutineAssistant) {
             try {

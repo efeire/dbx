@@ -51,18 +51,27 @@ export function useSchemaOptions() {
     const cached = schemaOptions.value[key];
     const lastLoad = schemaOptionMetadata.get(key);
     const revision = connectionStore.schemaChoiceRevision(connectionId, database);
-    const refresh = force || !!cached && lastLoad?.selection !== signature && selected?.some((name) => !cached.includes(name)) === true;
+    const refresh = force || (!!cached && lastLoad?.selection !== signature && selected?.some((name) => !cached.includes(name)) === true);
     if (cached && !refresh && lastLoad?.revision === revision) return;
     const pending = schemaOptionRequests.get(key);
     if (pending) return pending;
-    const generation = (schemaOptionRequestGenerations.get(key) ?? 0) + 1;
+    let generation = (schemaOptionRequestGenerations.get(key) ?? 0) + 1;
     schemaOptionRequestGenerations.set(key, generation);
 
-    const request = (async () => {
+    let request!: Promise<void>;
+    request = (async () => {
       loadingSchemaOptions.value[key] = true;
       try {
         await connectionStore.ensureConnected(connectionId, { activate: false });
+        if (schemaOptionRequestGenerations.get(key) !== generation) return;
         const selectionRequest = connectionStore.readVisibleSchemaSelection(connectionId, database, refresh);
+        // The forced store read synchronously invalidates both shared caches.
+        // Keep this request registered under the generation it just started.
+        if (refresh) {
+          generation = schemaOptionRequestGenerations.get(key) ?? generation;
+          schemaOptionRequests.set(key, request);
+          loadingSchemaOptions.value[key] = true;
+        }
         const requestRevision = connectionStore.schemaChoiceRevision(connectionId, database);
         const selection = await selectionRequest;
         if (schemaOptionRequestGenerations.get(key) !== generation || requestRevision !== connectionStore.schemaChoiceRevision(connectionId, database)) return;
