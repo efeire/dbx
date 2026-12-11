@@ -380,6 +380,7 @@ public interface DatabaseAgent {
         return BatchExecutor.executeBatchStatements(conn, statements, schema, this::setSchemaSQL, this::resetSchemaSQL);
     }
 
+    /** Returns the switch SQL, an empty string for managed context, or null for Connection.setSchema. */
     default String setSchemaSQL(String schema) {
         return "SET SCHEMA " + JdbcIdentifiers.INSTANCE.doubleQuote(schema);
     }
@@ -398,8 +399,20 @@ public interface DatabaseAgent {
         throw new UnsupportedOperationException("PL/SQL debugging is not supported");
     }
 
+    default Map<String, Object> plRoutineInspect(PlDebugStartRequest target) {
+        throw new UnsupportedOperationException("Typed routine calls are not supported");
+    }
+
+    default Map<String, Object> plRoutineExecute(PlDebugStartRequest target) {
+        throw new UnsupportedOperationException("Typed routine calls are not supported");
+    }
+
     default Map<String, Object> plDebugInspect(PlDebugStartRequest target) {
         throw new UnsupportedOperationException("PL/SQL debug inspection is not supported");
+    }
+
+    default Map<String, Object> plDebugInspect(PlDebugStartRequest target, long parameterDefaultsDeadlineUnixMs) {
+        return plDebugInspect(target);
     }
 
     /** Read-only metadata for selecting an exact named-target signature. */

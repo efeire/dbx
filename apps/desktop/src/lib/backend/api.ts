@@ -54,6 +54,13 @@ function forward<K extends keyof Backend>(name: K, logErrorDetails = true): Back
 // ---------------------------------------------------------------------------
 
 // PL/SQL debugger
+export const plRoutineSupports = forward("plRoutineSupports", false);
+export const plRoutineInspect = forward("plRoutineInspect", false);
+export const plRoutineExecute = forward("plRoutineExecute", false);
+export const plRoutineStatus = forward("plRoutineStatus", false);
+export const plRoutineCancel = forward("plRoutineCancel", false);
+export const plRoutineGetResultPage = forward("plRoutineGetResultPage", false);
+export const plRoutineReleaseResults = forward("plRoutineReleaseResults", false);
 export const plDebugBootstrap = forward("plDebugBootstrap", false);
 export const plDebugInspect = forward("plDebugInspect", false);
 export const plDebugCompile = forward("plDebugCompile", false);
@@ -65,6 +72,7 @@ export const plDebugHeartbeat = forward("plDebugHeartbeat", false);
 export const plDebugOperation = forward("plDebugOperation", false);
 export const plDebugOperate = forward("plDebugOperate", false);
 export const plDebugRead = forward("plDebugRead", false);
+export const plDebugDiscardResults = forward("plDebugDiscardResults", false);
 
 // Connection
 export const testConnection = forward("testConnection");
@@ -79,8 +87,20 @@ export const salesforceOauthRefresh = forward("salesforceOauthRefresh");
 export const salesforceOauthPasswordLogin = forward("salesforceOauthPasswordLogin");
 export const salesforceCurrentUser = forward("salesforceCurrentUser");
 export const connectDb = forward("connectDb");
+export const connectDbWithInfo = forward("connectDbWithInfo");
+export async function reserveWebConnectionAttempt(connectionId: string): Promise<string | undefined> {
+  return (await import("@/lib/backend/http")).reserveWebConnectionAttempt(connectionId);
+}
+export async function webConnectionAttemptStatus(connectionId: string): Promise<{ open: boolean; attempt?: string } | undefined> {
+  return (await import("@/lib/backend/http")).webConnectionAttemptStatus(connectionId);
+}
+export async function closeWebConnectionAttempt(connectionId: string, attempt: string, forgetSessionCredential: boolean): Promise<boolean> {
+  return (await import("@/lib/backend/http")).closeWebConnectionAttempt(connectionId, attempt, forgetSessionCredential);
+}
 export const connectionDatabaseInfo = forward("connectionDatabaseInfo");
 export const saveConnectionDatabaseInfo = forward("saveConnectionDatabaseInfo");
+export const capturePostgresSchemaRenameTarget = forward("capturePostgresSchemaRenameTarget");
+export const savePostgresSchemaRenamePreferences = forward("savePostgresSchemaRenamePreferences");
 export const unlockConnectionWrites = forward("unlockConnectionWrites");
 export const lockConnectionWrites = forward("lockConnectionWrites");
 export const connectionWriteUnlockState = forward("connectionWriteUnlockState");
@@ -484,6 +504,7 @@ export const saveDetachedTabHandoff = forward("saveDetachedTabHandoff");
 export const loadDetachedTabHandoff = forward("loadDetachedTabHandoff");
 export const listDetachedTabHandoffs = forward("listDetachedTabHandoffs");
 export const deleteDetachedTabHandoff = forward("deleteDetachedTabHandoff");
+export const clearDetachedHandoffTransaction = forward("clearDetachedHandoffTransaction");
 export const approveDetachedWindowClose = forward("approveDetachedWindowClose");
 export const loadSavedSqlEditorPositions = forward("loadSavedSqlEditorPositions");
 export const loadSqlDocumentBookmarks = forward("loadSqlDocumentBookmarks");
@@ -666,6 +687,7 @@ export type { MongoDumpFormat, MongoDumpSourceInput, MongoDumpCatalog, MongoDump
 // Database Export
 export const beginDatabaseBackupSnapshot = forward("beginDatabaseBackupSnapshot");
 export const exportDatabaseSql = forward("exportDatabaseSql");
+export const planDatabaseObjectExport = forward("planDatabaseObjectExport");
 export const cancelDatabaseExport = forward("cancelDatabaseExport");
 export const clearDatabaseExportCancellation = forward("clearDatabaseExportCancellation");
 export const databaseExportDestinationNeedsConfirmation = forward("databaseExportDestinationNeedsConfirmation");
@@ -1293,6 +1315,7 @@ export type {
   MongoExportSummary,
   DatabaseExportRequest,
   DatabaseExportSelectedObject,
+  PlannedDatabaseExportFile,
   ExportProgress,
   TableExportProgress,
   TableExportStatus,

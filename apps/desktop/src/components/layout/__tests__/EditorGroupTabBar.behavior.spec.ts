@@ -48,6 +48,7 @@ vi.mock("@/components/icons/DatabaseIcon.vue", () => ({
 }));
 
 import EditorGroupTabBar from "../EditorGroupTabBar.vue";
+import { setUiAnimationsEnabled, uiAnimationsEnabled } from "@/lib/app/appMotion";
 import { TAB_DRAG_SELECTION_CLASS } from "@/lib/tabs/tabDragSelection";
 import { TAB_WINDOW_TRANSFER, type useTabWindowTransfer } from "@/composables/useTabWindowTransfer";
 import { createNoopEditorToolbarActions, EDITOR_TOOLBAR_ACTIONS, type EditorToolbarActions } from "../editorToolbarActions";
@@ -102,8 +103,9 @@ function mountBar(
       locale: "en",
       messages: {
         en: {
-          toolbar: { pluginCenter: "Plugin Center" },
+          toolbar: { pluginCenter: "Plugin Center", newQuery: "New query" },
           common: { close: "Close" },
+          settings: { shortcutCloseTab: "Close current tab" },
           connectionGroup: { ungroupedLabel: "Ungrouped" },
           tabs: {
             tooltipConnection: "Connection:",
@@ -279,7 +281,7 @@ describe("EditorGroupTabBar behavior", () => {
     host.remove();
   });
 
-  it("opens a new query through the app action for this editor group", async () => {
+  it("opens a new query for this editor group from the plus button and the first menu item", async () => {
     const store = useQueryStore();
     const id = store.createTab("pg-1", "app", "users", "data", "public");
     const actions = createNoopEditorToolbarActions();
@@ -293,9 +295,15 @@ describe("EditorGroupTabBar behavior", () => {
     expect(buttons[0]!.classList.contains("justify-center")).toBe(true);
     buttons[0].click();
     expect(actions.newQuery).toHaveBeenCalledExactlyOnceWith(store.groups[0].id);
+    const visibleMenuItems = () => (tabPill(host, id).closest(".ctx-menu-stub") as any).__ctxMenuItems.filter((item: any) => item.visible !== false);
+    expect(visibleMenuItems()[0].label).toBe("New query");
+    visibleMenuItems()[0].action();
+    expect(actions.newQuery).toHaveBeenCalledTimes(2);
+    expect(actions.newQuery).toHaveBeenLastCalledWith(store.groups[0].id);
     actions.canNewQuery.value = false;
     await settle();
     expect(host.querySelector("[data-new-query-tab]")).toBeNull();
+    expect(visibleMenuItems().map((item: any) => item.label)).not.toContain("New query");
     app.unmount();
     host.remove();
   });
@@ -819,10 +827,14 @@ describe("EditorGroupTabBar behavior", () => {
   it("groups tab actions without dropping split and bulk close commands", async () => {
     const store = useQueryStore();
     const id = store.createTab("pg-1", "app", "Query 1", "query");
-    const { app, host } = mountBar(store.groups[0].id, [id], id, pinia);
+    const backgroundId = store.createTab("pg-1", "app", "Query 2", "query");
+    const { app, host } = mountBar(store.groups[0].id, [id, backgroundId], id, pinia);
     await settle();
     const items = (tabPill(host, id).closest(".ctx-menu-stub") as any).__ctxMenuItems.filter((item: any) => item.visible !== false);
-    expect(items.map((item: any) => item.label)).toEqual(["Rename", "Duplicate", "Copy tab name", "Split", "", "Pin", "Save all tabs", "Reopen closed tab", "Close", "Close multiple tabs", "", "Full title", "Locate", "", "Customize Tab Menu…"]);
+    expect(items.map((item: any) => item.label)).toEqual(["Rename", "Duplicate", "Copy tab name", "Split", "", "Pin", "Save all tabs", "Reopen closed tab", "Close current tab", "Close multiple tabs", "", "Full title", "Locate", "", "Customize Tab Menu…"]);
+    const backgroundItems = (tabPill(host, backgroundId).closest(".ctx-menu-stub") as any).__ctxMenuItems;
+    expect(backgroundItems.map((item: any) => item.label)).toContain("Close");
+    expect(backgroundItems.map((item: any) => item.label)).not.toContain("Close current tab");
     expect(items.find((item: any) => item.label === "Split").children.map((item: any) => item.label)).toEqual(["Split right", "Split down"]);
     expect(
       items
@@ -1172,7 +1184,10 @@ describe("active tab reveal scrolling (issue #12010)", () => {
   // re-centered tabs that were already fully visible, which shoved those
   // trailing special tabs out of the viewport as soon as the user switched back
   // to the tab before Settings.
-  it("reveals an activated tab without recentering it", async () => {
+  it.each([
+    [false, "instant"],
+    [true, "smooth"],
+  ] as const)("reveals an activated tab and layout changes without recentering it (animations %s)", async (animationsEnabled, expectedBehavior) => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const store = useQueryStore();
@@ -1183,7 +1198,13 @@ describe("active tab reveal scrolling (issue #12010)", () => {
     const activeTabId = ref(tabIds[0]!);
     const host = createHost();
 
+    const previousAnimations = uiAnimationsEnabled.value;
+    setUiAnimationsEnabled(animationsEnabled);
     const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+    const animation = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback: FrameRequestCallback) => {
+      callback(0);
+      return 0;
+    });
     try {
       const Root = defineComponent({
         setup() {
@@ -1211,11 +1232,18 @@ describe("active tab reveal scrolling (issue #12010)", () => {
       activeTabId.value = tabIds[tabIds.length - 2]!;
       await settle();
 
-      expect(scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({ inline: "nearest" }));
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: expectedBehavior, block: "nearest", inline: "nearest" });
+
+      scrollIntoView.mockClear();
+      settings.editorSettings.tabMaxWidth = 240;
+      await settle();
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: expectedBehavior, block: "nearest", inline: "nearest" });
 
       app.unmount();
     } finally {
+      animation.mockRestore();
       scrollIntoView.mockRestore();
+      setUiAnimationsEnabled(previousAnimations);
       host.remove();
     }
   });

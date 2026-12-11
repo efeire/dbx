@@ -49,6 +49,7 @@ vi.mock("@/lib/backend/api", () => ({
 vi.mock("@/stores/connectionStore", () => ({
   useConnectionStore: () => ({
     ensureConnected: backend.ensureConnected,
+    getConfig: () => undefined,
     listMongoCompletionFields: backend.listMongoCompletionFields,
   }),
 }));
@@ -580,6 +581,7 @@ describe("DocumentBrowser MongoDB query bar completion lifecycle", () => {
 
     await typeInto(filter!, "{discountC");
     const option = document.body.querySelector<HTMLElement>('[role="option"]');
+    expect(option?.classList.contains("dbx-code-text")).toBe(true);
 
     // The press must not blur the input: blur dismisses, which would unmount
     // the option before its click could land.

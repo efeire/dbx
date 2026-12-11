@@ -6,6 +6,10 @@ use crate::commands::connection::AppState;
 use dbx_core::backend_error::BackendError;
 use dbx_core::db;
 use dbx_core::models::connection::DatabaseType;
+use dbx_core::query::{
+    connection_batch_timeout, connection_multi_timeout, connection_statement_timeout, wait_for_statement_execution,
+    QueryExecutionError,
+};
 use dbx_core::query_cancel::RunningTaskMetadata;
 use dbx_core::sql::split_sql_statements;
 
@@ -67,7 +71,7 @@ pub enum ManualTransactionCommandError {
 }
 
 fn manual_transaction_command_error(error: String) -> ManualTransactionCommandError {
-    if let Some(error) = dbx_core::query::sqlserver_manual_transaction::backend_error(&error) {
+    if let Some(error) = dbx_core::query::manual_transaction_backend_error(&error) {
         return ManualTransactionCommandError::Structured(Box::new(error));
     }
     if dbx_core::query::is_manual_transaction_session_expired_error(&error) {
@@ -202,7 +206,7 @@ pub async fn execute_conditional_update(
         RunningTaskMetadata::query(connection_id.clone(), database.clone(), client_session_id.clone()),
     );
     let cancel_token = registered.token();
-    let response_timeout = dbx_core::query::query_timeout_duration(timeout_secs);
+    let response_timeout = connection_statement_timeout(&state, &connection_id, &sql, timeout_secs).await.client_wait();
     let app_state = state.inner().clone();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
@@ -251,10 +255,7 @@ pub async fn execute_conditional_update(
                     BackendError::from_sql_detail(message)
                 })
             }
-            Err(_) => Err(BackendError::from_timeout_detail(&format!(
-                "Query timed out after {} seconds",
-                timeout.as_secs().max(1)
-            ))),
+            Err(_) => Err(BackendError::from_timeout_detail(&dbx_core::query::detached_write_timeout_message(timeout))),
         },
         None => match result_rx.await {
             Ok(result) => result,
@@ -297,6 +298,7 @@ pub async fn execute_multi(
     preserve_explicit_transaction: Option<bool>,
     defer_lobs: Option<bool>,
     report_compilation_errors: Option<bool>,
+    password_change_receipt: Option<uuid::Uuid>,
 ) -> Result<Vec<dbx_core::query::ExecuteMultiResult>, BackendError> {
     let execution_id = execution_id.filter(|id| !id.trim().is_empty());
     let registered_query = execution_id.as_ref().map(|id| {
@@ -306,6 +308,28 @@ pub async fn execute_multi(
         )
     });
     let cancel_token = registered_query.as_ref().map(|query| query.token());
+    if let Some(receipt) = password_change_receipt {
+        if !database.is_empty() || schema.is_some() || catalog.is_some() || client_session_id.is_some() {
+            return Err(BackendError::from_legacy_backend(
+                "A prepared password change requires its original connection context",
+            ));
+        }
+        let result = dbx_core::query::execute_prepared_password_change(
+            &state,
+            &connection_id,
+            "",
+            true,
+            receipt,
+            &sql,
+            cancel_token,
+            dbx_core::query::QueryExecutionOptions { max_rows, execution_id, ..Default::default() },
+        )
+        .await;
+        if let Some(registered) = registered_query {
+            registered.finish_with_late_cancel(&result, true);
+        }
+        return result.map_err(|error| error.into_backend_error());
+    }
     let progress = execution_id.as_ref().map(|execution_id| {
         let app = app.clone();
         let execution_id = execution_id.clone();
@@ -337,6 +361,11 @@ pub async fn execute_multi(
     );
 
     let messages = query_messages_callback(&app, &state, execution_id.as_deref());
+    let keep_transaction_receipt = preserve_explicit_transaction.unwrap_or(false)
+        && client_session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+    let deadline = connection_multi_timeout(&state, &connection_id, &sql, timeout_secs, keep_transaction_receipt).await;
+    let state = state.inner().clone();
+    wait_for_statement_execution(deadline, async move {
     let result = dbx_core::query::query_messages::with_query_messages(
         messages,
         dbx_core::query::batch_progress::with_coalesced_execute_multi_progress(progress, |progress| {
@@ -353,6 +382,7 @@ pub async fn execute_multi(
                     page_size,
                     row_offset,
                     max_result_bytes,
+                    agent_export_page_bytes: None,
                     result_key_columns: result_key_columns.unwrap_or_default(),
                     table_data_preview: table_data_preview.unwrap_or(false),
                     catalog,
@@ -396,7 +426,10 @@ pub async fn execute_multi(
         registered_query.finish(&result);
     }
 
-    result.map_err(dbx_core::query::QueryExecutionError::into_backend_error)
+    result
+    })
+    .await
+    .map_err(QueryExecutionError::into_backend_error)
 }
 
 #[tauri::command]
@@ -592,29 +625,37 @@ pub async fn execute_batch(
     use_transaction: Option<bool>,
     bound_statements: Option<Vec<db::BlobBoundStatement>>,
 ) -> Result<db::QueryResult, String> {
-    if let Some(bound) = bound_statements.as_ref() {
+    if let Some(bound) = bound_statements {
         return dbx_core::query::execute_blob_bound_statements(
+            state.inner().clone(),
+            connection_id,
+            database,
+            statements,
+            bound,
+            schema,
+            use_transaction == Some(true),
+            timeout_secs,
+        )
+        .await
+        .map_err(QueryExecutionError::into_legacy_string);
+    }
+    let deadline = connection_batch_timeout(&state, &connection_id, &statements, timeout_secs).await;
+    let state = state.inner().clone();
+    wait_for_statement_execution(deadline, async move {
+        dbx_core::query::execute_statements_with_transaction_option(
             &state,
             &connection_id,
             &database,
             &statements,
-            bound,
             schema.as_deref(),
             use_transaction == Some(true),
             timeout_secs,
         )
-        .await;
-    }
-    dbx_core::query::execute_statements_with_transaction_option(
-        &state,
-        &connection_id,
-        &database,
-        &statements,
-        schema.as_deref(),
-        use_transaction == Some(true),
-        timeout_secs,
-    )
+        .await
+        .map_err(QueryExecutionError::from)
+    })
     .await
+    .map_err(QueryExecutionError::into_legacy_string)
 }
 
 #[tauri::command]
@@ -624,27 +665,37 @@ pub async fn execute_script(
     database: String,
     sql: String,
     schema: Option<String>,
+    timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, String> {
     let db_type = {
         let configs = state.configs.read().await;
         configs.get(&connection_id).map(|config| config.db_type)
     };
 
-    dbx_core::query::execute_statements(
-        &state,
-        &connection_id,
-        &database,
-        &db_type.map_or_else(
-            || split_sql_statements(&sql),
-            |db_type| dbx_core::sql::split_sql_statements_for_database(&sql, db_type),
-        ),
-        schema.as_deref(),
-        None,
-    )
+    let statements = db_type.map_or_else(
+        || split_sql_statements(&sql),
+        |db_type| dbx_core::sql::split_sql_statements_for_database(&sql, db_type),
+    );
+    let deadline = connection_batch_timeout(&state, &connection_id, &statements, timeout_secs).await;
+    let state = state.inner().clone();
+    wait_for_statement_execution(deadline, async move {
+        dbx_core::query::execute_statements(
+            &state,
+            &connection_id,
+            &database,
+            &statements,
+            schema.as_deref(),
+            timeout_secs,
+        )
+        .await
+        .map_err(QueryExecutionError::from)
+    })
     .await
+    .map_err(QueryExecutionError::into_legacy_string)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_in_transaction(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
@@ -653,29 +704,39 @@ pub async fn execute_in_transaction(
     schema: Option<String>,
     catalog: Option<String>,
     bound_statements: Option<Vec<db::BlobBoundStatement>>,
+    timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, String> {
-    if let Some(bound) = bound_statements.as_ref() {
+    if let Some(bound) = bound_statements {
         return dbx_core::query::execute_blob_bound_statements(
+            state.inner().clone(),
+            connection_id,
+            database,
+            statements,
+            bound,
+            schema,
+            true,
+            timeout_secs,
+        )
+        .await
+        .map_err(QueryExecutionError::into_legacy_string);
+    }
+    let deadline = connection_batch_timeout(&state, &connection_id, &statements, timeout_secs).await;
+    let state = state.inner().clone();
+    wait_for_statement_execution(deadline, async move {
+        dbx_core::query::execute_statements_in_transaction(
             &state,
             &connection_id,
             &database,
             &statements,
-            bound,
             schema.as_deref(),
-            true,
-            None,
+            catalog.as_deref(),
+            timeout_secs,
         )
-        .await;
-    }
-    dbx_core::query::execute_statements_in_transaction(
-        &state,
-        &connection_id,
-        &database,
-        &statements,
-        schema.as_deref(),
-        catalog.as_deref(),
-    )
+        .await
+        .map_err(QueryExecutionError::from)
+    })
     .await
+    .map_err(QueryExecutionError::into_legacy_string)
 }
 
 /// Schema Diff deploy entrypoint (legacy command name kept for API compatibility).
@@ -730,10 +791,32 @@ pub async fn begin_manual_transaction(
     database: String,
     schema: Option<String>,
     catalog: Option<String>,
+    workspace_client_session_id: Option<String>,
 ) -> Result<String, ManualTransactionCommandError> {
-    dbx_core::query::begin_manual_transaction(&state, &connection_id, &database, schema.as_deref(), catalog.as_deref())
-        .await
-        .map_err(manual_transaction_command_error)
+    match workspace_client_session_id.as_deref() {
+        Some(workspace) => {
+            dbx_core::query::begin_manual_transaction_for_workspace(
+                &state,
+                &connection_id,
+                &database,
+                schema.as_deref(),
+                catalog.as_deref(),
+                workspace,
+            )
+            .await
+        }
+        None => {
+            dbx_core::query::begin_manual_transaction(
+                &state,
+                &connection_id,
+                &database,
+                schema.as_deref(),
+                catalog.as_deref(),
+            )
+            .await
+        }
+    }
+    .map_err(manual_transaction_command_error)
 }
 
 #[tauri::command]
@@ -771,6 +854,7 @@ pub async fn execute_in_manual_transaction(
                 max_rows,
                 table_data_preview: table_data_preview.unwrap_or(false),
                 page_size,
+                agent_export_page_bytes: None,
                 result_session_id,
                 classification_sql,
                 execution_id,

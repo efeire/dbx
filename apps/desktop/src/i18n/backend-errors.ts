@@ -82,6 +82,16 @@ const taggedAiCliErrorKeys: Record<string, string> = {
 };
 
 const exactMessageKeys: Record<string, string> = {
+  native_job_context_changed: "nativeJobs.contextChanged",
+  native_job_context_expired: "nativeJobs.contextChanged",
+  native_job_page_scope_invalid: "nativeJobs.scopeInvalid",
+  native_job_page_scope_mismatch: "nativeJobs.scopeMismatch",
+  native_job_legacy_schema_creation_unavailable: "nativeJobs.legacySchemaCreationUnavailable",
+  native_job_scope_resolution_unavailable: "nativeJobs.scopeResolutionUnavailable",
+  native_job_scope_read_denied: "tree.navigationStatus.denied",
+  native_job_scope_read_unsupported: "tree.navigationStatus.unsupported",
+  native_job_scope_read_failed: "tree.navigationStatus.error",
+  native_job_scope_target_empty: "damengJobAdmin.emptyDetails",
   MYSQL_DATA_CHARSET_READ_ONLY: "connection.mysqlDataCharsetReadOnly",
   MYSQL_DATA_CHARSET_EXPORT_UNSUPPORTED: "connection.mysqlDataCharsetExportHint",
   MYSQL_DATA_CHARSET_TRANSFER_UNSUPPORTED: "connection.mysqlDataCharsetExportHint",
@@ -95,6 +105,9 @@ const exactMessageKeys: Record<string, string> = {
   "SQL folder is outside the opened root folder": "sqlFileTree.folderOutsideRoot",
   "Plugin update is in progress. Please try again after it finishes.": "pluginPlatform.updateInProgress",
   "Plugin update blocked by active operations. Please wait for them to finish.": "pluginPlatform.updateBlockedByOperations",
+  "Active transactions prevent this disconnect. Finish them in the original workspace and try again.": "connection.disconnectBlockedByTransaction",
+  "This connection or database is being disconnected. Try again after it closes.": "connection.disconnectInProgress",
+  "Connection attempt was superseded by a newer attempt": "connection.disconnectUnconfirmed",
   [PHOENIX_DRIVER_NOT_INSTALLED_ERROR]: "connection.phoenixDriverNotInstalled",
   [PHOENIX_JDBC_PLUGIN_NOT_INSTALLED_ERROR]: "connection.phoenixDriverNotInstalled",
 };

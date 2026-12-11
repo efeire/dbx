@@ -129,6 +129,10 @@ function remove(row: BreakpointRow) {
   });
 }
 
+function restoreSaved(row: (typeof store.pendingNativeBreakpoints)[number]) {
+  return run(row.line, () => store.restoreNativeBreakpoint(row, () => window.confirm(t("plDebug.breakpoints.confirmOriginalLine", { line: row.line }))));
+}
+
 function onIgnoreCountChange(row: BreakpointRow, event: Event) {
   const raw = (event.target as HTMLInputElement).value;
   const parsed = raw.trim() === "" ? 0 : Number(raw);
@@ -196,8 +200,8 @@ function changeNativeRules(row: BreakpointRow, patch: Parameters<typeof store.up
           <tr v-for="row in rows" :key="row.key" class="border-t" :class="row.enabled ? (row.warning ? 'bg-amber-50/60 dark:bg-amber-950/20' : '') : 'text-muted-foreground opacity-60'">
             <td class="whitespace-pre-wrap break-all px-2 py-1 align-top font-mono">
               {{ row.name || "—" }}
-              <span v-if="!row.enabled" class="ml-1 rounded bg-muted px-1 text-[10px] uppercase">{{ t("plDebug.breakpoints.disabled") }}</span>
-              <p v-if="row.warning" class="mt-0.5 flex items-start gap-1 font-sans text-[11px] text-amber-600 dark:text-amber-400">
+              <span v-if="!row.enabled" class="ml-1 rounded bg-muted px-1 text-px-10 uppercase">{{ t("plDebug.breakpoints.disabled") }}</span>
+              <p v-if="row.warning" class="mt-0.5 flex items-start gap-1 font-sans text-px-11 text-amber-600 dark:text-amber-400">
                 <AlertTriangle class="mt-0.5 h-3 w-3 shrink-0" />
                 <span class="whitespace-pre-wrap break-all">WARN {{ row.warning }}</span>
               </p>
@@ -255,7 +259,28 @@ function changeNativeRules(row: BreakpointRow, patch: Parameters<typeof store.up
               </div>
             </td>
           </tr>
-          <tr v-if="rows.length === 0">
+          <tr v-for="row in store.pendingNativeBreakpoints" :key="'saved-' + row.line" class="border-t">
+            <td class="break-all px-2 py-1 align-top font-mono">
+              {{ row.objectName }}
+              <span v-if="row.sourceChanged" class="block text-amber-600 dark:text-amber-400">{{ t("plDebug.breakpoints.sourceChanged") }}</span>
+              <span v-else class="block text-muted-foreground">{{ t("plDebug.breakpoints.disabled") }}</span>
+            </td>
+            <td class="px-2 py-1 align-top font-mono">{{ row.line }}</td>
+            <td class="px-2 py-1 align-top">{{ row.rules.ignoreCount || "—" }}</td>
+            <td class="break-all px-2 py-1 align-top">{{ row.rules.condition || "—" }}</td>
+            <td class="break-all px-2 py-1 align-top">{{ row.rules.message || "—" }}</td>
+            <td class="px-2 py-1 align-top">
+              <div class="flex items-center">
+                <Button variant="ghost" size="sm" class="h-6 w-6 p-0" :disabled="busyLine !== null || !store.canChangeNativeBreakpoints" :title="t('plDebug.breakpoints.enable')" @click="restoreSaved(row)">
+                  <Power class="h-3.5 w-3.5" />
+                </Button>
+                <Button variant="ghost" size="sm" class="h-6 w-6 p-0" :disabled="busyLine !== null" :title="t('plDebug.breakpoints.remove')" @click="store.forgetSavedNativeBreakpoint(row)">
+                  <Trash2 class="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </td>
+          </tr>
+          <tr v-if="rows.length === 0 && store.pendingNativeBreakpoints.length === 0">
             <td colspan="6" class="px-2 py-3 text-center text-muted-foreground">
               {{ t("plDebug.breakpoints.empty") }}
             </td>

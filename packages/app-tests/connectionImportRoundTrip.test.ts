@@ -77,7 +77,11 @@ function installBackend(initialConnections: ConnectionConfig[], initialLayout: S
     }
     if (url === "/api/connection/save") {
       const body = JSON.parse(String(init?.body ?? "{}"));
-      state.connections = Array.isArray(body) ? body : body.configs;
+      const configs: ConnectionConfig[] = Array.isArray(body) ? body : body.configs;
+      const removed: string[] = body.removedIds ?? [];
+      const merged = new Map(state.connections.filter((connection) => !removed.includes(connection.id)).map((connection) => [connection.id, connection]));
+      for (const config of configs) merged.set(config.id, config);
+      state.connections = [...merged.values()];
       return json(null);
     }
     if (url === "/api/tunnel-profiles/list") return json(state.profiles);
@@ -210,7 +214,39 @@ async function decryptExport(content: string) {
   return JSON.parse(await decryptConfig(JSON.parse(content), PASSPHRASE));
 }
 
+test.each([false, true])("legacy display flags (%s) survive plain and encrypted exports without rewriting storage", async (value) => {
+  const legacy: ConnectionConfig = { ...conn("legacy", "Legacy", 3306), show_extensions: value, show_database_links: value, show_native_jobs: value, show_user_admin: value, external_config: { show_extensions: value, retained: "nested" } };
+  const backend = installBackend([legacy], null);
+  const capture = installExportCapture();
+  const storage = installMemoryStorage();
+  try {
+    setActivePinia(createPinia());
+    const store = useConnectionStore();
+    await store.initFromDisk();
+    assert.equal(backend.state.connections[0].show_extensions, value);
+    for (const protection of [{ mode: "plaintext" }, { mode: "encrypted", passphrase: PASSPHRASE }] as ConnectionExportProtection[]) {
+      await store.exportConnectionsToFile(protection);
+      const content = await capture.content();
+      const exported = protection.mode === "encrypted" ? await decryptExport(content) : JSON.parse(content);
+      for (const key of ["show_extensions", "show_database_links", "show_native_jobs", "show_user_admin"] as const) {
+        assert.equal(exported.connections[0][key], legacy[key]);
+      }
+      assert.equal(exported.connections[0].password, protection.mode === "encrypted" ? "secret" : "");
+      assert.deepEqual(exported.connections[0].external_config, legacy.external_config);
+      const preview = await store.parseConnectionsImport(content, protection.mode === "encrypted" ? PASSPHRASE : null);
+      assert.equal(preview.connections[0].password, protection.mode === "encrypted" ? "secret" : "");
+      assert.deepEqual(preview.connections[0].external_config, legacy.external_config);
+    }
+    assert.equal(backend.state.connections[0].show_extensions, value);
+  } finally {
+    storage.restore();
+    capture.restore();
+    backend.restore();
+  }
+});
+
 test("selective encrypted export keeps only chosen connections, layout, and tunnel profiles", async () => {
+  const proxyParams = "proxy=http://fixture-user:fixture-secret@proxy.test:8080;no_proxy=localhost";
   const backend = installBackend([], null, [
     { type: "ssh", id: "tunnel-1", host: "bastion-1", port: 22, user: "root" },
     { type: "ssh", id: "tunnel-2", host: "bastion-2", port: 22, user: "root" },
@@ -224,14 +260,17 @@ test("selective encrypted export keeps only chosen connections, layout, and tunn
 
     const prod = store.createConnectionGroup("Prod");
     const dev = store.createConnectionGroup("Dev");
-    await store.addConnection({ ...conn("a-1", "Prod DB 1", 3306), transport_layers: [tunnelLayer("layer-a", "tunnel-1")] }, prod);
+    await store.addConnection({ ...conn("a-1", "Prod DB 1", 3306), url_params: proxyParams, transport_layers: [tunnelLayer("layer-a", "tunnel-1")] }, prod);
     await store.addConnection({ ...conn("a-2", "Prod DB 2", 3307), transport_layers: [tunnelLayer("layer-b", "tunnel-2")] }, prod);
     await store.addConnection({ ...conn("a-3", "Dev DB 1", 3308), transport_layers: [tunnelLayer("layer-c", "tunnel-1")] }, dev);
     await store.addConnection(conn("a-4", "Scratch", 3309), null);
 
     const selected = store.connections.filter((connection) => connection.name === "Prod DB 1" || connection.name === "Dev DB 1").map((connection) => connection.id);
     await store.exportConnectionsToFile({ mode: "encrypted", passphrase: PASSPHRASE }, selected);
-    const decrypted = await decryptExport(await capture.content());
+    const encrypted = await capture.content();
+    assert.equal(encrypted.includes("fixture-secret"), false);
+    const decrypted = await decryptExport(encrypted);
+    assert.equal(decrypted.connections[0].url_params, proxyParams);
 
     assert.deepEqual(
       decrypted.connections.map((connection: ConnectionConfig) => connection.name),

@@ -30,7 +30,7 @@ import {
 } from "@/stores/settingsStore";
 import type { AiConfigItem } from "@/types/ai";
 import { DATA_GRID_DEFAULT_VISIBLE_COPY_EXTRACTORS, DATA_GRID_EXTRACTOR_OPTIONS_MIGRATION_VERSION, DATA_GRID_VISIBLE_COPY_EXTRACTORS_MIGRATION_VERSION } from "@/lib/dataGrid/dataGridCopyExtractor";
-import { DEFAULT_DATA_GRID_FONT_FAMILY, DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY } from "@/lib/app/appFonts";
+import { DEFAULT_MONO_FONT_FAMILY, TYPOGRAPHY_VERSION, typographyDefaults, DEFAULT_DATA_GRID_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY } from "@/lib/app/appFonts";
 
 describe("normalizeEditorSettings", () => {
   it("defaults sidebar hover to enabled with a 300ms delay and validates saved values", () => {
@@ -58,6 +58,16 @@ describe("normalizeEditorSettings", () => {
     expect(normalizeEditorSettings(JSON.parse(JSON.stringify(settings.editorSettings)))).toMatchObject(changes);
     settings.updateEditorSettings(defaults as { defaultExportMode: "immediate"; dataGridHideToolbarLabels: boolean });
     expect(settings.editorSettings).toMatchObject(defaults);
+  });
+
+  it("disables an unmarked export row cap and retains a newly enabled cap across reload", async () => {
+    const legacy = normalizeEditorSettings({ exportRowLimitEnabled: true, exportRowLimit: 42000 });
+    expect(legacy).toMatchObject({ exportRowLimitEnabled: false, exportRowLimit: 42000 });
+    setActivePinia(createPinia());
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    store.updateEditorSettings({ exportRowLimitEnabled: true, exportRowLimit: 42000 });
+    expect(normalizeEditorSettings(JSON.parse(JSON.stringify(store.editorSettings)))).toMatchObject({ exportRowLimitEnabled: true, exportRowLimit: 42000 });
   });
 
   it("defaults dataGridOrderByVisible to true and dataGridWhereRatio to 0.5", () => {
@@ -91,12 +101,15 @@ describe("normalizeEditorSettings", () => {
   });
 
   it("preserves result export view options across settings updates and reload normalization", async () => {
-    const defaults = { dataGridExportInToolbar: false, dataGridLoadAllInToolbar: false, showSaveResult: true, warnIncompleteExport: true };
+    const defaults = { dataGridExportInToolbar: true, dataGridLoadAllInToolbar: true, showSaveResult: true, warnIncompleteExport: true };
+    expect(DEFAULT_EDITOR_SETTINGS).toMatchObject(defaults);
     expect(normalizeEditorSettings({})).toMatchObject(defaults);
+    expect(normalizeEditorSettings({ dataGridExportInToolbar: false })).toMatchObject({ dataGridExportInToolbar: false, dataGridLoadAllInToolbar: true });
+    expect(normalizeEditorSettings({ dataGridLoadAllInToolbar: false })).toMatchObject({ dataGridExportInToolbar: true, dataGridLoadAllInToolbar: false });
     setActivePinia(createPinia());
     const { useSettingsStore } = await import("@/stores/settingsStore");
     const settings = useSettingsStore();
-    const changes = { dataGridExportInToolbar: true, dataGridLoadAllInToolbar: true, showSaveResult: false, warnIncompleteExport: false };
+    const changes = { dataGridExportInToolbar: false, dataGridLoadAllInToolbar: false, showSaveResult: false, warnIncompleteExport: false };
     settings.updateEditorSettings(changes);
     expect(normalizeEditorSettings(JSON.parse(JSON.stringify(settings.editorSettings)))).toMatchObject(changes);
   });
@@ -243,7 +256,7 @@ describe("normalizeEditorSettings", () => {
   });
 
   it("defaults and sanitizes AI conversation typography independently", () => {
-    expect(normalizeEditorSettings({})).toMatchObject({ aiFontFamily: "", aiFontSize: 12 });
+    expect(normalizeEditorSettings({})).toMatchObject({ aiFontFamily: DEFAULT_UI_FONT_FAMILY, aiFontSize: 12 });
     expect(
       normalizeEditorSettings({
         fontFamily: "SQL editor font",
@@ -257,7 +270,7 @@ describe("normalizeEditorSettings", () => {
       aiFontFamily: "'Atkinson Hyperlegible', sans-serif",
       aiFontSize: 18,
     });
-    expect(normalizeEditorSettings({ aiFontFamily: null, aiFontSize: 999 } as any)).toMatchObject({ aiFontFamily: "", aiFontSize: 24 });
+    expect(normalizeEditorSettings({ aiFontFamily: null, aiFontSize: 999 } as any)).toMatchObject({ aiFontFamily: DEFAULT_UI_FONT_FAMILY, aiFontSize: 24 });
     expect(normalizeEditorSettings({ aiFontSize: "18" } as any).aiFontSize).toBe(12);
   });
 
@@ -1067,7 +1080,7 @@ describe("normalizeEditorSettings", () => {
   it("normalizes the global query timeout and inherited connection ids", () => {
     expect(normalizeEditorSettings({}).globalConnectTimeoutSecs).toBe(10);
     expect(normalizeEditorSettings({ globalConnectTimeoutSecs: 0 }).globalConnectTimeoutSecs).toBe(1);
-    expect(normalizeEditorSettings({}).globalQueryTimeoutSecs).toBe(60);
+    expect(normalizeEditorSettings({}).globalQueryTimeoutSecs).toBe(0);
     expect(normalizeEditorSettings({ queryTimeoutSecs: 45 } as any).globalQueryTimeoutSecs).toBe(45);
     expect(normalizeEditorSettings({ globalQueryTimeoutSecs: -1 }).globalQueryTimeoutSecs).toBe(0);
     expect(normalizeEditorSettings({ globalQueryTimeoutSecs: 301 }).globalQueryTimeoutSecs).toBe(301);
@@ -1934,6 +1947,29 @@ describe("settingsStore persisted settings initialization", () => {
     setActivePinia(createPinia());
   });
 
+  it("defaults missing left-toolbar labels to off and restores each saved choice", async () => {
+    let saved: Record<string, unknown> = { toolbarItems: { driverManager: false, pinnedMenuItems: ["openSql"] } };
+    vi.doMock("@/lib/backend/api", () => ({
+      loadEditorSettings: async () => saved,
+      saveEditorSettings: async (settings: Record<string, unknown>) => {
+        saved = JSON.parse(JSON.stringify(settings));
+      },
+    }));
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    let store = useSettingsStore();
+    await store.initEditorSettings();
+    expect(store.editorSettings.toolbarItems.showPrimaryLabels).toBe(false);
+
+    for (const showPrimaryLabels of [true, false]) {
+      await store.updateEditorSettingsAndPersist({ toolbarItems: { ...store.editorSettings.toolbarItems, showPrimaryLabels } });
+      expect(saved.toolbarItems).toMatchObject({ showPrimaryLabels, driverManager: false, pinnedMenuItems: ["openSql"] });
+      setActivePinia(createPinia());
+      store = useSettingsStore();
+      await store.initEditorSettings();
+      expect(store.editorSettings.toolbarItems.showPrimaryLabels).toBe(showPrimaryLabels);
+    }
+  });
+
   it("persists sidebar hover preferences across restarts and restores defaults", async () => {
     let saved: Record<string, unknown> | null = null;
     vi.doMock("@/lib/backend/api", () => ({
@@ -2020,6 +2056,7 @@ describe("settingsStore persisted settings initialization", () => {
 
   it("can retry editor settings initialization without losing saved values", async () => {
     const loadEditorSettings = vi.fn().mockRejectedValueOnce(new Error("storage temporarily unavailable")).mockResolvedValueOnce({
+      typographyVersion: TYPOGRAPHY_VERSION,
       fontSize: 17,
       theme: "xcode-dark",
       executeMode: "all",
@@ -2129,6 +2166,30 @@ describe("settingsStore persisted settings initialization", () => {
     expect(saveEditorSettings).toHaveBeenLastCalledWith(expect.objectContaining({ compactTabTitle: false, compactTabTitleDefaultVersion: COMPACT_TAB_TITLE_DEFAULT_VERSION }));
   });
 
+  it("defaults to compact completion sources and reloads a saved opt-out", async () => {
+    let saved = { ...DEFAULT_EDITOR_SETTINGS };
+    const loadEditorSettings = vi.fn(async () => saved);
+    const saveEditorSettings = vi.fn(async (value: typeof saved) => {
+      saved = value;
+    });
+    vi.doMock("@/lib/backend/api", () => ({ loadEditorSettings, saveEditorSettings }));
+
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    await store.initEditorSettings();
+    expect(normalizeEditorSettings({}).compactSqlCompletionSources).toBe(true);
+    expect(store.editorSettings.compactSqlCompletionSources).toBe(true);
+    await store.updateEditorSettingsAndPersist({ compactSqlCompletionSources: false });
+    expect(saved.compactSqlCompletionSources).toBe(false);
+
+    setActivePinia(createPinia());
+    const reloaded = useSettingsStore();
+    await reloaded.initEditorSettings();
+    expect(reloaded.editorSettings.compactSqlCompletionSources).toBe(false);
+    await reloaded.updateEditorSettingsAndPersist({ compactSqlCompletionSources: DEFAULT_EDITOR_SETTINGS.compactSqlCompletionSources });
+    expect(saved.compactSqlCompletionSources).toBe(true);
+  });
+
   it("migrates the legacy 500ms completion delay to the 50ms default but keeps deliberate values", () => {
     const stamp = { completionAutoActivationDelayDefaultVersion: COMPLETION_AUTO_ACTIVATION_DELAY_DEFAULT_VERSION };
     expect(DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs).toBe(50);
@@ -2209,8 +2270,59 @@ describe("settingsStore persisted settings initialization", () => {
     expect(saveEditorSettings).toHaveBeenLastCalledWith(expect.objectContaining({ tableCompletionSchemaQualification: "always" }));
   });
 
+  it("initializes the four typography defaults once and preserves independent changes after reload", async () => {
+    const chosenFonts = {
+      uiFontFamily: `'Arial', "Microsoft YaHei", sans-serif`,
+      aiFontFamily: "Georgia, serif",
+      fontFamily: "'Cascadia Code', Consolas, monospace",
+      tableFontFamily: "'Arial', 'Noto Sans CJK SC', sans-serif",
+    };
+    let saved: Record<string, unknown> = { ...chosenFonts, sidebarFontSize: 20, aiFontSize: 18, fontSize: 22, tableFontSize: 15, uiScale: 1.25 };
+    const loadEditorSettings = vi.fn(async () => ({ ...saved }));
+    const saveEditorSettings = vi.fn(async (settings: Record<string, unknown>) => {
+      saved = JSON.parse(JSON.stringify(settings));
+    });
+    vi.doMock("@/lib/backend/api", () => ({ loadEditorSettings, saveEditorSettings }));
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    await store.initEditorSettings();
+    expect(store.editorSettings).toMatchObject({ ...typographyDefaults(), ...chosenFonts, typographyVersion: TYPOGRAPHY_VERSION, uiScale: 1.25 });
+    await store.updateEditorSettingsAndPersist({ sidebarFontSize: 19, aiFontSize: 17, fontSize: 16.5, tableFontSize: 41 });
+    const saves = saveEditorSettings.mock.calls.length;
+    setActivePinia(createPinia());
+    const restarted = useSettingsStore();
+    await restarted.initEditorSettings();
+    expect(restarted.editorSettings).toMatchObject({ ...chosenFonts, sidebarFontSize: 19, aiFontSize: 17, fontSize: 16.5, tableFontSize: 41 });
+    expect(saveEditorSettings).toHaveBeenCalledTimes(saves);
+  });
+
+  it("preserves the migration marker and selected sizes from a newer typography version", async () => {
+    const settings = { typographyVersion: TYPOGRAPHY_VERSION + 1, sidebarFontSize: 19, aiFontSize: 21, fontSize: 14.75, tableFontSize: 45 };
+    const loadEditorSettings = vi.fn().mockResolvedValue(settings);
+    const saveEditorSettings = vi.fn();
+    vi.doMock("@/lib/backend/api", () => ({ loadEditorSettings, saveEditorSettings }));
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    await store.initEditorSettings();
+    expect(store.editorSettings).toMatchObject(settings);
+    expect(saveEditorSettings).toHaveBeenCalledWith(expect.objectContaining(settings));
+  });
+
+  it("keeps sizes when an Appearance-only snapshot is the first settings record on disk", async () => {
+    const restored = { typographyVersion: TYPOGRAPHY_VERSION, sidebarFontSize: 19, aiFontSize: 21, fontSize: 18.5, tableFontSize: 32 };
+    const loadEditorSettings = vi.fn().mockResolvedValue(restored);
+    const saveEditorSettings = vi.fn();
+    vi.doMock("@/lib/backend/api", () => ({ loadEditorSettings, saveEditorSettings }));
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    const store = useSettingsStore();
+    await store.initEditorSettings();
+    expect(store.editorSettings).toMatchObject(restored);
+    expect(saveEditorSettings).toHaveBeenCalledWith(expect.objectContaining(restored));
+  });
+
   it("persists and resets AI typography without changing editor or interface fonts", async () => {
     const loadEditorSettings = vi.fn().mockResolvedValue({
+      typographyVersion: TYPOGRAPHY_VERSION,
       fontFamily: "SQL editor font",
       uiFontFamily: "Interface font",
     });
@@ -2247,7 +2359,7 @@ describe("settingsStore persisted settings initialization", () => {
     expect(store.editorSettings).toMatchObject({
       fontFamily: "SQL editor font",
       uiFontFamily: "Interface font",
-      aiFontFamily: "",
+      aiFontFamily: DEFAULT_EDITOR_SETTINGS.aiFontFamily,
       aiFontSize: 12,
     });
   });
@@ -2636,6 +2748,7 @@ describe("settingsStore editor settings persistence", () => {
 
   it("rolls back a failed atomic update and allows retry", async () => {
     const loadEditorSettings = vi.fn().mockResolvedValue({
+      typographyVersion: TYPOGRAPHY_VERSION,
       ignoredUpdateVersion: "",
       updateChannel: "stable",
       executeModeDefaultVersion: EXECUTE_MODE_CURRENT_DEFAULT_VERSION,
@@ -2687,6 +2800,7 @@ describe("settingsStore editor settings persistence", () => {
   it("serializes overlapping saves so an older snapshot cannot finish last", async () => {
     let resolveFirstSave!: () => void;
     const loadEditorSettings = vi.fn().mockResolvedValue({
+      typographyVersion: TYPOGRAPHY_VERSION,
       ignoredUpdateVersion: "",
       updateChannel: "stable",
       executeModeDefaultVersion: EXECUTE_MODE_CURRENT_DEFAULT_VERSION,
@@ -2726,6 +2840,7 @@ describe("settingsStore editor settings persistence", () => {
   it("does not carry a failed atomic value into an already queued unrelated save", async () => {
     let rejectFirstSave!: (error: Error) => void;
     const loadEditorSettings = vi.fn().mockResolvedValue({
+      typographyVersion: TYPOGRAPHY_VERSION,
       ignoredUpdateVersion: "",
       updateChannel: "stable",
       theme: "system",

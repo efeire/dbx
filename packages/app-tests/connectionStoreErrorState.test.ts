@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createPinia, setActivePinia } from "pinia";
 import { test, vi } from "vitest";
+import { closeWebConnectionAttempt, reserveWebConnectionAttempt, webConnectionAttemptStatus } from "../../apps/desktop/src/lib/backend/http.ts";
 import { useConnectionStore } from "../../apps/desktop/src/stores/connectionStore.ts";
 import type { ConnectionConfig } from "../../apps/desktop/src/types/database.ts";
 
@@ -38,6 +39,24 @@ function jsonResponse(value: unknown): Response {
   return new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
 }
 
+test("an older Web server cannot acknowledge a receipt-scoped close", async () => {
+  const requests: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    requests.push(String(input));
+    return new Response(null, { status: 404 });
+  };
+
+  try {
+    assert.equal(await reserveWebConnectionAttempt("redis"), undefined);
+    assert.equal(await webConnectionAttemptStatus("redis"), undefined);
+    assert.equal(await closeWebConnectionAttempt("redis", "original-receipt", true), false);
+    assert.deepEqual(requests, ["/api/connection/reserve-web-attempt", "/api/connection/web-attempt-status", "/api/connection/close-web-attempt"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("successful disconnect clears the connection error", async () => {
   const restoreStorage = installMemoryStorage();
   const originalFetch = globalThis.fetch;
@@ -57,6 +76,7 @@ test("successful disconnect clears the connection error", async () => {
     await store.disconnect("conn-1");
 
     assert.equal(store.connectionErrors["conn-1"], undefined);
+    assert.equal(store.connectedIds.has("conn-1"), false);
   } finally {
     globalThis.fetch = originalFetch;
     restoreStorage();
@@ -88,12 +108,18 @@ test("failed disconnect keeps the existing connection error", async () => {
   }
 });
 
-test("hanging disconnect request still clears local connection state", async () => {
+test("hanging protected disconnect preserves local connection state without a release receipt", async () => {
   vi.useFakeTimers();
   const restoreStorage = installMemoryStorage();
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input) => {
+  let recordDisconnectRequest!: (body: unknown) => void;
+  const disconnectRequest = new Promise<unknown>((resolve) => {
+    recordDisconnectRequest = resolve;
+  });
+  globalThis.fetch = (async (input, init) => {
     if (String(input) === "/api/connection/disconnect") {
+      const { connectionId, protectTransactions } = JSON.parse(String(init?.body));
+      recordDisconnectRequest({ connectionId, protectTransactions });
       return new Promise<Response>(() => {});
     }
     return new Response("unexpected request", { status: 500 });
@@ -116,15 +142,24 @@ test("hanging disconnect request still clears local connection state", async () 
     });
 
     const disconnectPromise = store.disconnect("conn-1");
-    await vi.advanceTimersByTimeAsync(5000);
-    await disconnectPromise;
+    const rejectedDisconnect = assert.rejects(disconnectPromise, /DBX did not confirm the disconnect/);
+    const request = await disconnectRequest;
+    assert.deepEqual(request, { connectionId: "conn-1", protectTransactions: true });
 
-    assert.equal(store.connectionErrors["conn-1"], undefined);
-    assert.equal(store.connectedIds.has("conn-1"), false);
-    assert.equal(store.activeConnectionId, null);
-    assert.equal(store.treeNodes[0].isLoading, false);
-    assert.equal(store.treeNodes[0].isExpanded, false);
-    assert.deepEqual(store.treeNodes[0].children, []);
+    await vi.advanceTimersByTimeAsync(4999);
+    assert.equal(store.connectedIds.has("conn-1"), true);
+    await Promise.all([vi.advanceTimersByTimeAsync(1), rejectedDisconnect]);
+
+    assert.equal(store.connectionErrors["conn-1"], "metadata failed");
+    assert.equal(store.connectedIds.has("conn-1"), true);
+    assert.equal(store.isConnectionClosedByUser("conn-1"), false);
+    assert.equal(store.activeConnectionId, "conn-1");
+    assert.equal(store.treeNodes[0].isLoading, true);
+    assert.equal(store.treeNodes[0].isExpanded, true);
+    assert.deepEqual(
+      store.treeNodes[0].children?.map((child) => child.id),
+      ["conn-1:db"],
+    );
   } finally {
     vi.useRealTimers();
     globalThis.fetch = originalFetch;
@@ -332,7 +367,72 @@ test("late original connect success does not disconnect a newer connected state"
   }
 });
 
-test("hanging database metadata load times out and clears loading state", async () => {
+test.each([false, true])("Oracle connection success only updates its current saved entry (edited: %s)", async (editedWhileConnecting) => {
+  const restoreStorage = installMemoryStorage();
+  const originalFetch = globalThis.fetch;
+  const config: ConnectionConfig = { ...conn("oracle"), db_type: "oracle", save_password: true, oracle_connection_type: "service_name" };
+  let completeFirstConnection!: (response: Response) => void;
+  const firstResponse = new Promise<Response>((resolve) => (completeFirstConnection = resolve));
+  const sentConfigs: ConnectionConfig[] = [];
+  let saves = 0;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input) === "/api/connection/connect-info") {
+      sentConfigs.push(JSON.parse(String(init?.body)).config);
+      return sentConfigs.length === 1 ? firstResponse : jsonResponse({ id: config.id });
+    }
+    if (String(input) === "/api/connection/save") saves += 1;
+    return jsonResponse(null);
+  }) as typeof fetch;
+
+  try {
+    setActivePinia(createPinia());
+    const store = useConnectionStore();
+    const other = conn("other");
+    store.connections = [config, other];
+    const connecting = store.connect(config);
+    await vi.waitFor(() => assert.equal(sentConfigs.length, 1));
+    if (editedWhileConnecting) store.connections[0] = { ...config, oracle_connection_type: "sid" };
+    completeFirstConnection(jsonResponse({ id: config.id, oracleConnectVariant: "descriptor_sid" }));
+    await connecting;
+
+    const effectiveConfig = store.getConfig(config.id)!;
+    const expectedMode = editedWhileConnecting ? "sid" : "descriptor_sid";
+    assert.equal(effectiveConfig.oracle_connection_type, expectedMode);
+    assert.deepEqual(store.getConfig(other.id), other);
+    await store.connect(effectiveConfig);
+    assert.equal(sentConfigs[1].oracle_connection_type, expectedMode);
+    assert.equal(saves, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreStorage();
+  }
+});
+
+test("Web connect-info fallback preserves the reserved Redis attempt", async () => {
+  const originalFetch = globalThis.fetch;
+  const { connectDbWithInfo } = await import("../../apps/desktop/src/lib/backend/http.ts");
+  const config: ConnectionConfig = { ...conn("redis"), db_type: "redis" };
+  const requests: Array<{ url: string; body: unknown }> = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    requests.push({ url, body: JSON.parse(String(init?.body)) });
+    return url === "/api/connection/connect-info" ? new Response(null, { status: 404 }) : jsonResponse(config.id);
+  }) as typeof fetch;
+  try {
+    assert.deepEqual(await connectDbWithInfo(config, 1, undefined, "reserved-attempt"), { id: config.id });
+    assert.deepEqual(requests, [
+      { url: "/api/connection/connect-info", body: { config, clientAttempt: 1, webAttempt: "reserved-attempt" } },
+      { url: "/api/connection/connect", body: { config, clientAttempt: 1, webAttempt: "reserved-attempt" } },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test.each([
+  { queryTimeoutSecs: undefined, metadataTimeoutSecs: 60 },
+  { queryTimeoutSecs: 60, metadataTimeoutSecs: 65 },
+])("hanging database metadata load times out locally after $metadataTimeoutSecs seconds", async ({ queryTimeoutSecs, metadataTimeoutSecs }) => {
   vi.useFakeTimers();
   const restoreStorage = installMemoryStorage();
   const originalFetch = globalThis.fetch;
@@ -346,7 +446,8 @@ test("hanging database metadata load times out and clears loading state", async 
   try {
     setActivePinia(createPinia());
     const store = useConnectionStore();
-    store.addEphemeralConnection(conn("conn-1"));
+    store.addEphemeralConnection({ ...conn("conn-1"), query_timeout_secs: queryTimeoutSecs });
+    assert.equal(store.getConfig("conn-1")?.query_timeout_secs, queryTimeoutSecs ?? 0);
     store.activeConnectionId = "conn-1";
     store.treeNodes.push({
       id: "conn-1",
@@ -357,10 +458,13 @@ test("hanging database metadata load times out and clears loading state", async 
     });
 
     const loadPromise = store.loadDatabases("conn-1");
-    const timeoutRejection = assert.rejects(() => loadPromise, /Connection timed out while loading databases after 65s/);
-
-    await vi.advanceTimersByTimeAsync(65000);
-    await timeoutRejection;
+    await Promise.all([
+      assert.rejects(loadPromise, new RegExp(`Connection timed out while loading databases after ${metadataTimeoutSecs}s`)),
+      vi.advanceTimersByTimeAsync(metadataTimeoutSecs * 1000 - 1).then(() => {
+        assert.equal(store.connectedIds.has("conn-1"), true);
+        return vi.advanceTimersByTimeAsync(1);
+      }),
+    ]);
 
     assert.equal(store.treeNodes[0].isLoading, false);
     assert.equal(store.connectedIds.has("conn-1"), false);
@@ -424,8 +528,8 @@ test("utility-only connection cache is ignored and replaced with live metadata c
 
     assert.equal(listDatabasesCalls, 1);
     assert.deepEqual(
-      store.treeNodes[0].children?.map((child) => child.type),
-      ["database", "user-admin"],
+      store.treeNodes[0].children?.filter((child) => child.type !== "user-admin").map((child) => child.type),
+      ["database"],
     );
     assert.deepEqual(
       savedPayload?.children?.map((child: any) => child.type),
@@ -437,7 +541,7 @@ test("utility-only connection cache is ignored and replaced with live metadata c
   }
 });
 
-test("empty root metadata does not replace existing databases with only user admin", async () => {
+test("empty root metadata preserves existing databases", async () => {
   const restoreStorage = installMemoryStorage();
   const originalFetch = globalThis.fetch;
   let savedPayload: any = null;
@@ -481,12 +585,12 @@ test("empty root metadata does not replace existing databases with only user adm
     await store.loadDatabases("conn-1");
 
     assert.deepEqual(
-      store.treeNodes[0].children?.map((child) => child.type),
-      ["database", "user-admin"],
+      store.treeNodes[0].children?.filter((child) => child.type !== "user-admin").map((child) => child.type),
+      ["database"],
     );
     assert.deepEqual(
-      store.treeNodes[0].children?.map((child) => child.id),
-      ["conn-1:app", "conn-1:__user_admin"],
+      store.treeNodes[0].children?.filter((child) => child.type === "database").map((child) => child.id),
+      ["conn-1:app"],
     );
     assert.deepEqual(
       savedPayload?.children?.map((child: any) => child.id),
@@ -542,8 +646,8 @@ test("dropping the last visible database removes the stale node instead of prese
     await store.loadDatabases("conn-1");
 
     assert.deepEqual(
-      store.treeNodes[0].children?.map((child) => child.type),
-      ["user-admin"],
+      store.treeNodes[0].children?.filter((child) => child.type !== "user-admin").map((child) => child.type),
+      [],
     );
     assert.equal(
       store.treeNodes[0].children?.some((child) => child.id === "conn-1:app"),
@@ -590,10 +694,7 @@ test.each([
     });
 
     const loadPromise = store[loader]("conn-1");
-    const timeoutRejection = assert.rejects(() => loadPromise, new RegExp(`Connection timed out while loading ${label} after 65s`));
-
-    await vi.advanceTimersByTimeAsync(65000);
-    await timeoutRejection;
+    await Promise.all([assert.rejects(loadPromise, new RegExp(`Connection timed out while loading ${label} after 60s`)), vi.advanceTimersByTimeAsync(60_000)]);
 
     assert.equal(store.treeNodes[0].isLoading, false);
     assert.equal(store.connectedIds.has("conn-1"), false);

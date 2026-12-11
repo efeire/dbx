@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MAX_PERSISTED_TAB_SQL_CHARS, planOpenTabSqlSpill, serializeOpenTabs, restoreOpenTabsPayload } from "@/lib/app/openTabsPersistence";
+import { createSavedSqlEditorFoldSnapshot } from "@/lib/app/savedSqlEditorPosition";
 import type { QueryTab } from "@/types/database";
 
 function queryTab(overrides: Partial<QueryTab>): QueryTab {
@@ -35,6 +36,48 @@ describe("openTabsPersistence originalSql round-trip", () => {
     expect(roundTrip([queryTab({})])[0].editorBookmarks).toEqual([]);
   });
 
+  it("preserves stable Job page scope and exact selection independently across schemas", () => {
+    const tabs = ["A", "B"].map((schema) => queryTab({ id: schema, mode: "database-jobs", nativeJobPage: { schema, kind: "scheduler" }, nativeJobAdmin: { kind: "scheduler", owner: schema, name: "SAME" } }));
+    const restored = roundTrip(tabs);
+    expect(restored.map((tab) => tab.nativeJobPage)).toEqual([
+      { schema: "A", kind: "scheduler" },
+      { schema: "B", kind: "scheduler" },
+    ]);
+    expect(restored.map((tab) => tab.nativeJobAdmin)).toEqual(tabs.map((tab) => tab.nativeJobAdmin));
+    expect(restored.map((tab) => tab.database)).toEqual(["db", "db"]);
+  });
+  it("restores saved SQL folds and the selected Job scope in the same session", () => {
+    const sql = "SELECT\n  1\nFROM dual";
+    const folds = createSavedSqlEditorFoldSnapshot(sql, [{ from: 6, to: 11 }]);
+    const page = { schema: "APP", kind: "scheduler", schedulerCategory: "regular" } as const;
+    const job = { kind: "scheduler", owner: "APP", name: "RUN_REPORT" } as const;
+    const restored = roundTrip([
+      queryTab({ id: "file", savedSqlId: "saved", sql, originalSql: sql, editorFolds: folds }),
+      queryTab({ id: "jobs", mode: "database-jobs", nativeJobPage: page, nativeJobAdmin: job }),
+      queryTab({ id: "create-job", mode: "database-jobs", nativeJobCreationTargets: [{ database: "db", ...page }] }),
+    ]);
+
+    expect(restored.map((tab) => tab.id)).toEqual(["file", "jobs"]);
+    expect(restored[0]).toMatchObject({ savedSqlId: "saved", sql: "", editorFolds: folds });
+    expect(restored[1]).toMatchObject({ nativeJobPage: page, nativeJobAdmin: job });
+  });
+  it("keeps session Job inputs and one-shot creation requests out of persistent navigation", () => {
+    const tab = queryTab({
+      mode: "database-jobs",
+      nativeJobPage: { schema: "A", kind: "scheduler" },
+      nativeJobCreateRequest: 1,
+      nativeJobWorkspace: { snapshot: { pageIdentity: "session-page", retained: [], create: { open: true, name: "PRIVATE_SESSION_INPUT", kind: "scheduler", scheduler: { argumentContext: "runtime-context" }, legacy: {}, dameng: {} } } },
+    });
+    const [saved] = serializeOpenTabs([tab]);
+    expect(saved).not.toHaveProperty("nativeJobWorkspace");
+    expect(saved).not.toHaveProperty("nativeJobCreateRequest");
+    expect(JSON.stringify(saved)).not.toContain("PRIVATE_SESSION_INPUT");
+    expect(JSON.stringify(saved)).not.toContain("runtime-context");
+    const [restored] = restoreOpenTabsPayload({ tabs: [{ ...saved, nativeJobWorkspace: tab.nativeJobWorkspace, nativeJobCreateRequest: 99 }], activeTabId: tab.id }).tabs;
+    expect(restored.nativeJobWorkspace).toBeUndefined();
+    expect(restored.nativeJobCreateRequest).toBeUndefined();
+    expect(restored.nativeJobPage).toEqual({ schema: "A", kind: "scheduler" });
+  });
   it("preserves retained result source connections independently of the editor connection", () => {
     const base = { title: "Result", sequence: 1, sql: "SELECT 1", createdAt: 1 };
     const [restored] = roundTrip([
@@ -439,12 +482,11 @@ describe("openTabsPersistence detached connection tabs", () => {
 describe("openTabsPersistence oversized SQL", () => {
   const oversizedSql = `-- head\n${"SELECT 1;\n".repeat(MAX_PERSISTED_TAB_SQL_CHARS / 10)}`;
 
-  it("truncates an oversized editor body and records the original length", () => {
-    const [saved] = serializeOpenTabs([queryTab({ sql: oversizedSql })]).map((tab) => tab as Record<string, unknown>);
+  it("keeps oversized editor text when serialized without a recovery file plan", () => {
+    const [saved] = serializeOpenTabs([queryTab({ sql: oversizedSql })]);
 
-    expect((saved.sql as string).length).toBe(MAX_PERSISTED_TAB_SQL_CHARS);
-    expect(saved.sqlTruncated).toBe(true);
-    expect(saved.sqlTruncatedChars).toBe(oversizedSql.length);
+    expect(saved.sql).toBe(oversizedSql);
+    expect(saved.sqlTruncated).toBeUndefined();
   });
 
   it("reports the full body as a spill and leaves small tabs alone", () => {
@@ -456,6 +498,8 @@ describe("openTabsPersistence oversized SQL", () => {
     expect(spills[0].sql).toBe(oversizedSql);
     expect(savedTabs.map((tab) => tab.id)).toEqual(["big", "small"]);
     expect(savedTabs[0].sqlTruncated).toBe(true);
+    expect(savedTabs[0].sqlTruncatedChars).toBe(oversizedSql.length);
+    expect(savedTabs[0].sql).toHaveLength(MAX_PERSISTED_TAB_SQL_CHARS);
     expect(savedTabs[1].sql).toBe("SELECT 1");
     expect(savedTabs[1].sqlTruncated).toBeUndefined();
   });
@@ -483,20 +527,37 @@ describe("openTabsPersistence oversized SQL", () => {
     expect(saved.sqlRecoveryPath).toBe("/tmp/recovery/t1.sql");
   });
 
-  it("truncates redundant SQL copies (lastExecutedSql, resultBases, result runs)", () => {
+  it("binds a full SQL body once to every matching result role and preserves distinct bodies", () => {
+    const sortedSql = `${oversizedSql} ORDER BY 1`;
     const [saved] = serializeOpenTabs([
       queryTab({
         sql: "SELECT 1",
         lastExecutedSql: oversizedSql,
         resultBaseSql: oversizedSql,
-        resultSortedSql: oversizedSql,
+        resultSortedSql: sortedSql,
         resultRuns: [{ id: "run-1", title: "Result", sequence: 1, sql: oversizedSql, createdAt: 1 }],
       }),
     ]);
 
-    expect(saved.lastExecutedSql?.length).toBe(MAX_PERSISTED_TAB_SQL_CHARS);
-    expect(saved.resultBaseSql?.length).toBe(MAX_PERSISTED_TAB_SQL_CHARS);
-    expect(saved.resultSortedSql?.length).toBe(MAX_PERSISTED_TAB_SQL_CHARS);
-    expect(saved.resultRuns?.[0]?.sql.length).toBe(MAX_PERSISTED_TAB_SQL_CHARS);
+    expect(saved.resultSqlContents).toHaveLength(2);
+    expect(saved.resultSqlBindings).toEqual({ lastExecutedSql: 0, resultBaseSql: 0, resultSortedSql: 1 });
+    expect(saved.resultRuns?.[0]?.resultSqlBindings).toEqual({ sql: 0 });
+    const restored = restoreOpenTabsPayload({ tabs: [saved] }).tabs[0]!;
+    expect(restored.lastExecutedSql === oversizedSql).toBe(true);
+    expect(restored.resultBaseSql === oversizedSql).toBe(true);
+    expect(restored.resultSortedSql === sortedSql).toBe(true);
+    expect(restored.resultRuns?.[0]?.sql === oversizedSql).toBe(true);
+    expect(restored.sql).toBe("SELECT 1");
+  });
+
+  it("keeps an ambiguous legacy result SQL unavailable after a second save", () => {
+    const preview = oversizedSql.slice(0, MAX_PERSISTED_TAB_SQL_CHARS - 1);
+    const restored = restoreOpenTabsPayload({ tabs: [queryTab({ sql: "SELECT 1", lastExecutedSql: preview })] }).tabs[0]!;
+    const [saved] = serializeOpenTabs([restored]);
+    expect(saved.resultSqlBindings).toEqual({ lastExecutedSql: null });
+    expect(saved.resultSqlContents).toBeUndefined();
+    const reopened = restoreOpenTabsPayload({ tabs: [saved] }).tabs[0]!;
+    expect(reopened.lastExecutedSql).toBeUndefined();
+    expect(reopened.resultSqlRecovery).toEqual({ lastExecutedSql: null });
   });
 });

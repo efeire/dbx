@@ -647,10 +647,28 @@ async function applyPendingSql() {
           }
           return results;
         }
+        const passwordProof = passwordChange?.selfChange ? await connectionStore.preparePasswordRetirement(connection) : undefined;
+        if (passwordProof && !passwordProof.runtimeReceipt) throw new Error(t("userAdmin.passwordChangedCleanupFailed"));
+        if (
+          passwordProof &&
+          (!sqlDialogOpen.value ||
+            pendingSql.value !== sql ||
+            generation !== previewGeneration ||
+            selectedUserKey.value !== subjectKey ||
+            (oracleAction && execution?.stopRequested) ||
+            props.connection.id !== connection.id ||
+            props.connection.password_retirement_proof !== passwordProof.credentialRevision ||
+            (passwordProof.ephemeralFingerprint !== undefined && connectionConfigFingerprint(props.connection) !== passwordProof.ephemeralFingerprint))
+        )
+          return undefined;
         let queryResults: Awaited<ReturnType<typeof api.executeMulti>>;
         try {
           if (oracleAction && execution) execution.dispatchedStepIds.add(execution.plan.steps[0].id);
-          queryResults = await api.executeMulti(connection.id, "", sql, undefined, undefined, { maxRows: 1000, continueOnError: true });
+          queryResults = await api.executeMulti(connection.id, "", sql, undefined, undefined, {
+            maxRows: 1000,
+            continueOnError: true,
+            ...(passwordProof ? { passwordChangeReceipt: passwordProof.runtimeReceipt } : {}),
+          });
         } catch (error) {
           if (!oracleAction || !execution) throw error;
           execution.results = [{ step: execution.plan.steps[0], status: "failed", outcome: "unknown", message: t("oracleSecurity.writeUnknown") }];
@@ -676,38 +694,40 @@ async function applyPendingSql() {
           throw new Error(String(failed.rows[0]?.[0] ?? t("userAdmin.applyFailedUnknown")));
         }
         if (execution) execution.results = [{ step: execution.plan.steps[0], status: "success" }];
-        if (passwordChange?.selfChange) {
-          const retiredConfig = { ...connection, password: "", save_password: false };
+        if (passwordChange?.selfChange && passwordProof) {
+          const displayedUser = selectedUserKey.value;
+          const stillShowingLogin = props.connection.id === connection.id && props.connection.password_retirement_proof === passwordProof.credentialRevision;
+          const retiredConfig = { ...props.connection, password: "", save_password: false };
           const retiredFingerprint = connectionConfigFingerprint(retiredConfig);
           const retiredIdentity = `${connection.id}:${retiredFingerprint}`;
           try {
-            if (identity === connectionIdentity.value) {
-              const retirementId = ++passwordRetirementId;
+            const retirementId = ++passwordRetirementId;
+            if (stillShowingLogin) {
               activeRetirementId = retirementId;
-              passwordRetirement.value = { id: retirementId, identity, subjectKey, retiredIdentity, retiring: true };
+              passwordRetirement.value = { id: retirementId, identity: connectionIdentity.value, subjectKey: displayedUser, retiredIdentity, retiring: true };
               if (execution) {
                 execution.retiring = true;
                 execution.retiringIdentity = retiredIdentity;
               }
-              const retirement = await connectionStore.retirePasswordAfterChange(passwordChange.connectionId, connectionConfigFingerprint(connection));
-              if (execution) execution.retiring = false;
-              if (passwordRetirement.value?.id === retirementId) passwordRetirement.value.retiring = false;
-              if (
-                retirement.status === "retired" &&
-                retirement.fingerprint === retiredFingerprint &&
-                connectionIdentity.value === `${connection.id}:${retirement.fingerprint}` &&
-                selectedUserKey.value === subjectKey &&
-                passwordRetirement.value?.id === retirementId &&
-                (!execution || oracleExecution.value?.id === execution.id)
-              ) {
-                passwordReconnectRequired.value = true;
-                passwordDialogOpen.value = false;
-                toast(t("userAdmin.passwordChangedReconnect"), 8000);
+            }
+            const retirement = await connectionStore.retirePasswordAfterChange(passwordChange.connectionId, passwordProof, (saved) => {
+              const pending = passwordRetirement.value;
+              if (pending?.id === retirementId) {
+                pending.identity = connectionIdentity.value;
+                pending.retiredIdentity = `${saved.id}:${connectionConfigFingerprint(saved)}`;
+                if (execution) execution.retiringIdentity = pending.retiredIdentity;
               }
+            });
+            if (execution) execution.retiring = false;
+            if (passwordRetirement.value?.id === retirementId) passwordRetirement.value.retiring = false;
+            if (retirement.status === "retired" && connectionIdentity.value === `${connection.id}:${retirement.fingerprint}` && selectedUserKey.value === displayedUser && passwordRetirement.value?.id === retirementId && (!execution || oracleExecution.value?.id === execution.id)) {
+              passwordReconnectRequired.value = true;
+              passwordDialogOpen.value = false;
+              toast(t("userAdmin.passwordChangedReconnect"), 8000);
             }
           } catch {
             if (execution) execution.retiring = false;
-            if (passwordRetirement.value?.retiredIdentity === connectionIdentity.value && selectedUserKey.value === subjectKey && passwordRetirement.value.id === activeRetirementId && (!execution || oracleExecution.value?.id === execution.id)) {
+            if (passwordRetirement.value?.retiredIdentity === connectionIdentity.value && selectedUserKey.value === displayedUser && passwordRetirement.value.id === activeRetirementId && (!execution || oracleExecution.value?.id === execution.id)) {
               passwordReconnectRequired.value = true;
               passwordCleanupFailed.value = true;
               passwordDialogOpen.value = false;
@@ -1208,7 +1228,7 @@ onBeforeUnmount(() => {
       <div class="flex min-w-0 items-center gap-2">
         <ShieldCheck class="h-4 w-4 text-primary" />
         <div class="truncate text-sm font-semibold">{{ t("userAdmin.title") }}</div>
-        <Badge variant="outline" class="h-5 rounded-md px-1.5 text-[11px]">{{ connection.name }}</Badge>
+        <Badge variant="outline" class="h-5 rounded-md px-1.5 text-px-11">{{ connection.name }}</Badge>
       </div>
       <div class="ml-auto flex items-center gap-1.5">
         <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="passwordReconnectRequired" @click="loadUsers">
@@ -1264,10 +1284,10 @@ onBeforeUnmount(() => {
             <UserRound class="h-4 w-4" />
             <span class="min-w-0">
               <span class="block truncate font-medium">{{ userLabel(user) || t("userAdmin.anonymous") }}</span>
-              <span v-if="userDetail(user)" class="mt-1 inline-flex max-w-full rounded-full border bg-muted/40 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+              <span v-if="userDetail(user)" class="mt-1 inline-flex max-w-full rounded-full border bg-muted/40 px-1.5 py-0.5 text-px-10 leading-none text-muted-foreground">
                 <span class="truncate">{{ userDetail(user) }}</span>
               </span>
-              <span v-if="user.accountLocked === true" class="ms-1 mt-1 inline-flex items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[10px] leading-none text-destructive">
+              <span v-if="user.accountLocked === true" class="ms-1 mt-1 inline-flex items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-px-10 leading-none text-destructive">
                 <Lock class="h-2.5 w-2.5" aria-hidden="true" />{{ t("userAdmin.accountLocked") }}
               </span>
             </span>
@@ -1285,7 +1305,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex min-w-0 items-center gap-2">
             <div class="truncate text-sm font-semibold">{{ userLabel(selectedUser) }}</div>
-            <Badge v-if="selectedDetail" variant="outline" class="h-5 max-w-[180px] rounded-full px-2 py-0 text-[10px] font-normal">
+            <Badge v-if="selectedDetail" variant="outline" class="h-5 max-w-[180px] rounded-full px-2 py-0 text-px-10 font-normal">
               <span class="truncate">{{ selectedDetail }}</span>
             </Badge>
           </div>
@@ -1348,7 +1368,7 @@ onBeforeUnmount(() => {
           <aside v-if="canEditPrivileges" class="flex min-h-0 flex-col bg-muted/10">
             <div class="border-b p-3">
               <div class="text-xs font-semibold">{{ t("userAdmin.privilegeEditor") }}</div>
-              <div class="mt-1 text-[11px] leading-4 text-muted-foreground">{{ t(isOracle ? "oracleSecurity.managementHint" : usePrivilegeScopeEditor && provider?.authorizationModel === "mysql" ? "userAdmin.privilegeAppendHint" : "userAdmin.privilegeHint") }}</div>
+              <div class="mt-1 text-px-11 leading-4 text-muted-foreground">{{ t(isOracle ? "oracleSecurity.managementHint" : usePrivilegeScopeEditor && provider?.authorizationModel === "mysql" ? "userAdmin.privilegeAppendHint" : "userAdmin.privilegeHint") }}</div>
             </div>
             <div class="min-h-0 flex-1 overflow-auto p-3" :class="{ 'flex flex-col': isOracle }">
               <template v-if="isPostgres || isOracle">
@@ -1372,15 +1392,15 @@ onBeforeUnmount(() => {
                 <Input v-model="privilegeRole" class="mb-3 h-8 text-xs" :placeholder="t('userAdmin.memberRole')" />
               </template>
               <div v-else-if="usePrivilegeScopeEditor" class="flex min-h-0 flex-col gap-2" :class="isOracle ? 'flex-1' : 'h-full'">
-                <p v-if="isOracle" class="text-[11px] text-muted-foreground">{{ t("oracleSecurity.limited") }}</p>
-                <p v-if="createDatabasesLoadError" class="text-[11px] text-destructive">{{ createDatabasesLoadError }}</p>
-                <p v-if="isOracle && privilegeAuthorizations.length && !privilegeAuthorizationsValid" class="text-[11px] text-destructive">{{ t("oracleSecurity.invalidObjectSelection") }}</p>
+                <p v-if="isOracle" class="text-px-11 text-muted-foreground">{{ t("oracleSecurity.limited") }}</p>
+                <p v-if="createDatabasesLoadError" class="text-px-11 text-destructive">{{ createDatabasesLoadError }}</p>
+                <p v-if="isOracle && privilegeAuthorizations.length && !privilegeAuthorizationsValid" class="text-px-11 text-destructive">{{ t("oracleSecurity.invalidObjectSelection") }}</p>
                 <AuthorizationScopeEditor :key="connectionIdentity" v-model="privilegeAuthorizations" compact :provider="provider" :object-scope="oracleObjectScope" :databases="createDatabases" :databases-loading="createDatabasesLoading" :connection-id="connection.id" />
-                <div v-if="currentTableGrantsLoading" class="flex items-center gap-2 text-[11px] text-muted-foreground">
+                <div v-if="currentTableGrantsLoading" class="flex items-center gap-2 text-px-11 text-muted-foreground">
                   <Loader2 class="h-3.5 w-3.5 animate-spin" />
                   {{ t("userAdmin.loadingGrants") }}
                 </div>
-                <p v-else-if="tableGrantLoadError" class="text-[11px] text-destructive">{{ tableGrantLoadError }}</p>
+                <p v-else-if="tableGrantLoadError" class="text-px-11 text-destructive">{{ tableGrantLoadError }}</p>
               </div>
               <template v-else-if="!isOracle">
                 <label class="mb-2 block text-xs font-medium">
@@ -1399,7 +1419,7 @@ onBeforeUnmount(() => {
                   v-for="privilege in availablePrivileges"
                   :key="privilege"
                   type="button"
-                  class="flex h-7 items-center gap-1.5 rounded-md border px-2 text-left text-[11px] hover:bg-accent"
+                  class="flex h-7 items-center gap-1.5 rounded-md border px-2 text-left text-px-11 hover:bg-accent"
                   :class="selectedPrivilegeSet.has(privilege) ? 'border-primary bg-primary/10 text-primary' : 'bg-background'"
                   @click="togglePrivilege(privilege)"
                 >
@@ -1415,7 +1435,7 @@ onBeforeUnmount(() => {
               <span class="min-w-0 flex-1">
                 {{ isOracle && privilegeScope !== "table" ? `${t("oracleSecurity.grantOption")} (WITH ADMIN OPTION)` : privilegeScope === "role" ? t("userAdmin.adminOption") : t("userAdmin.grantOption") }}
                 <!-- 撤权语句本身不带 GRANT OPTION，明确说明避免误解 -->
-                <span v-if="privilegeScope !== 'role'" class="mt-0.5 block text-[10px] text-muted-foreground">{{ t("userAdmin.grantOptionHint") }}</span>
+                <span v-if="privilegeScope !== 'role'" class="mt-0.5 block text-px-10 text-muted-foreground">{{ t("userAdmin.grantOptionHint") }}</span>
               </span>
             </label>
             <div class="flex shrink-0 items-center justify-end gap-2 border-t p-3">

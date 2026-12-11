@@ -9,6 +9,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   defaultAutoKeepResults: false,
   continueOnErrorOnBatch: false,
+  keepExplicitTransactionInAutoCommit: false,
+  reportTransaction: vi.fn(),
   analyzeEditableQueryEditability: vi.fn(),
   cancelQuery: vi.fn(),
   closeClientConnectionSession: vi.fn(),
@@ -41,14 +43,20 @@ vi.mock("@/stores/connectionStore", () => ({
   useConnectionStore: () => ({
     ensureConnected: mocks.ensureConnected,
     getConfig: mocks.getConnectionConfig,
+    connectionIdentifierQuote: () => '"',
+    connectionStateRevision: () => 0,
     recordConnectionLostError: vi.fn(),
   }),
 }));
 
 vi.mock("@/stores/settingsStore", () => ({
   useSettingsStore: () => ({
-    editorSettings: { autoCalculateTotalRows: false, pageSize: 100, continueOnErrorOnBatch: mocks.continueOnErrorOnBatch, defaultAutoKeepResults: mocks.defaultAutoKeepResults },
+    editorSettings: { autoCalculateTotalRows: false, pageSize: 100, continueOnErrorOnBatch: mocks.continueOnErrorOnBatch, defaultAutoKeepResults: mocks.defaultAutoKeepResults, keepExplicitTransactionInAutoCommit: mocks.keepExplicitTransactionInAutoCommit },
   }),
+}));
+vi.mock("@/lib/tabs/tabWindowOwnership", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tabs/tabWindowOwnership")>()),
+  reportTabWindowTransactionState: mocks.reportTransaction,
 }));
 
 vi.mock("@/composables/useDataGridEditor", () => ({
@@ -221,6 +229,8 @@ describe("queryStore multi-statement errors", () => {
     vi.clearAllMocks();
     mocks.defaultAutoKeepResults = false;
     mocks.continueOnErrorOnBatch = false;
+    mocks.keepExplicitTransactionInAutoCommit = false;
+    mocks.reportTransaction.mockResolvedValue("idle");
     vi.unstubAllGlobals();
     mocks.tabResultSnapshots.clear();
     installLocalStorage();
@@ -592,6 +602,58 @@ describe("queryStore multi-statement errors", () => {
     ]);
   });
 
+  it.each(["retry", "skip"] as const)("tracks the moved tab's MySQL transaction when batch recovery runs with %s", async (action) => {
+    mocks.keepExplicitTransactionInAutoCommit = true;
+    const sql = "SELECT 1; CALL failed(); START TRANSACTION; SELECT 2";
+    const ok = { columns: [], rows: [], affected_rows: 0, execution_time_ms: 1 };
+    mocks.executeMultiWithProgress
+      .mockReset()
+      .mockResolvedValueOnce([
+        { ...ok, statement_index: 0, auto_commit_open_transaction: false },
+        { ...ok, statement_index: 1, execution_error: true, error: structuredSqlError(), auto_commit_open_transaction: false },
+      ])
+      .mockResolvedValueOnce([{ ...ok, statement_index: 0, auto_commit_open_transaction: true }]);
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const source = useQueryStore();
+    const tabId = source.createTab("mysql-1", "app", "Query", "query", undefined, sql);
+    const handoff = await source.prepareDetachedTab(tabId);
+    setActivePinia(createPinia());
+    const target = useQueryStore();
+    await target.receiveTabWindowTransfer(
+      [tabId],
+      async () => {
+        await target.adoptDetachedTab(handoff);
+        return true;
+      },
+      async () => {},
+      async () => true,
+    );
+    const tab = target.tabs.find((item) => item.id === tabId)!;
+
+    await target.executeTabSql(tabId, sql);
+    await vi.waitFor(() =>
+      expect(mocks.reportTransaction.mock.calls).toEqual([
+        [tabId, "inFlight"],
+        [tabId, "idle"],
+      ]),
+    );
+    // Keep the batch recovery snapshot while changing the visible namespace.
+    tab.database = "new_database";
+    mocks.reportTransaction.mockClear();
+
+    await expect(target.resumeBatchSql(tabId, action)).resolves.toBe(true);
+    expect(mocks.executeMultiWithProgress.mock.calls[1]?.slice(0, 2)).toEqual(["mysql-1", "app"]);
+    expect(mocks.executeMultiWithProgress.mock.calls[1]?.[5]).toMatchObject({ clientSessionId: tabId });
+    expect(tab.database).toBe("new_database");
+    expect(tab.autoCommitOpenTransaction).toBe(true);
+    await vi.waitFor(() =>
+      expect(mocks.reportTransaction.mock.calls).toEqual([
+        [tabId, "inFlight"],
+        [tabId, "open"],
+      ]),
+    );
+  });
+
   it.each([
     ["retry", 1, ["success", "success", "success", "success", "success"]],
     ["skip", 2, ["success", "error", "success", "success", "success"]],
@@ -951,6 +1013,21 @@ describe("queryStore multi-statement errors", () => {
     await store.executeTabSql(tabA, "-- switch back\nALTER SESSION SET CURRENT_SCHEMA = APP");
     expect(store.tabs.find((tab) => tab.id === tabA)?.completionContextVersion).toBe(2);
     expect(mocks.executeMulti.mock.calls.map((call) => call[5]?.clientSessionId)).toEqual([tabA, tabA, tabA]);
+  });
+
+  it("keeps a generated view tied to its selected target after a second selection", async () => {
+    mocks.getConnectionConfig.mockReturnValue({ id: "test", name: "Oracle", db_type: "oracle", database: "ORCL" });
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const targets = ["FIRST", "SECOND"].map((schema) => ({ database: "ORCL", schema, nodeType: "group-views" as const }));
+    const id = store.openObjectTemplateCreation("test", targets)!;
+    store.selectObjectTemplateTarget(id, 0);
+    const tab = store.tabs.find((item) => item.id === id)!;
+    const originalSql = tab.sql;
+    expect(originalSql).toMatch(/create\s+view/i);
+    store.selectObjectTemplateTarget(id, 1);
+    store.updateSchema(id, "SECOND");
+    expect(tab).toMatchObject({ schema: "FIRST", sql: originalSql, objectSource: { schema: "FIRST" } });
   });
 
   it("resolves the actual SAP HANA schema from the executing Agent session", async () => {

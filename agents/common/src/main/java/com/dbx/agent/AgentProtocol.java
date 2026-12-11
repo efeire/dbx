@@ -70,6 +70,9 @@ public final class AgentProtocol {
     // DatabaseAgent implementation. They are intentionally excluded from
     // COMMON_METHODS so the handshake of unrelated drivers stays unchanged.
     public static final String METHOD_PL_DEBUG_PROBE = "pl_debug_probe";
+    public static final String METHOD_PL_ROUTINE_INSPECT = "pl_routine_inspect";
+    public static final String METHOD_PL_ROUTINE_EXECUTE = "pl_routine_execute";
+    public static final String METHOD_PL_ROUTINE_CANCEL = "pl_routine_cancel";
     public static final String METHOD_PL_DEBUG_INSPECT = "pl_debug_inspect";
     public static final String METHOD_PL_DEBUG_RESOLVE_TARGET = "pl_debug_resolve_target";
     public static final String METHOD_PL_DEBUG_COMPILE = "pl_debug_compile";
@@ -202,6 +205,7 @@ public final class AgentProtocol {
     public static final String CAPABILITY_MONGO_BULK_WRITE = "mongo_bulk_write";
     public static final String CAPABILITY_MONGO_RENAME_COLLECTION = "mongo_rename_collection";
     public static final String CAPABILITY_MONGO_FIND_CURSOR = "mongo_find_cursor";
+    public static final String CAPABILITY_MONGO_EXACT_DOCUMENT_ID = "mongo_exact_document_id_v1";
     public static final String CAPABILITY_MULTI_SESSION = "multi_session";
     public static final String CAPABILITY_STRUCTURED_ERROR_V1 = "structured_error_v1";
     public static final String CAPABILITY_BLOB_BIND_STATEMENTS_V1 = "blob_bind_statements_v1";
@@ -210,6 +214,12 @@ public final class AgentProtocol {
     public static final String CAPABILITY_NATIVE_JOB_SESSION_V1 = "native_job_session_v1";
     public static final String CAPABILITY_EXACT_METADATA_IDENTITY_V1 = "exact_metadata_identity_v1";
     public static final String CAPABILITY_DATAPUMP_V1 = "datapump_v1";
+    public static final String CAPABILITY_OBJECT_LIST_COMMENTS_V1 = "object_list_comments_v1";
+    public static final String CAPABILITY_TABLE_LIST_COMMENTS_V1 = "table_list_comments_v1";
+    public static final String CAPABILITY_DATAPUMP_SCOPED_LIFECYCLE_V1 = "datapump_scoped_lifecycle_v1";
+    public static final String CAPABILITY_QUERY_PAGE_BYTES_V1 = "query_page_bytes_v1";
+    public static final String CAPABILITY_PL_ROUTINE_INSPECT_V1 = "pl_routine_inspect_v1";
+    public static final String CAPABILITY_PL_ROUTINE_EXECUTE_V2 = "pl_routine_execute_v2";
     public static final String CAPABILITY_ZOOKEEPER_ENDPOINT_ROUTES = "zookeeper_endpoint_routes";
 
     public static final List<String> CAPABILITIES = Collections.unmodifiableList(Arrays.asList(
@@ -249,10 +259,17 @@ public final class AgentProtocol {
         CAPABILITY_MONGO_BULK_WRITE,
         CAPABILITY_MONGO_RENAME_COLLECTION,
         CAPABILITY_MONGO_FIND_CURSOR,
+        CAPABILITY_MONGO_EXACT_DOCUMENT_ID,
         CAPABILITY_NATIVE_JOB_LEGACY_V1,
         CAPABILITY_NATIVE_JOB_SESSION_V1,
         CAPABILITY_EXACT_METADATA_IDENTITY_V1,
-        CAPABILITY_DATAPUMP_V1
+        CAPABILITY_DATAPUMP_V1,
+        CAPABILITY_OBJECT_LIST_COMMENTS_V1,
+        CAPABILITY_TABLE_LIST_COMMENTS_V1,
+        CAPABILITY_DATAPUMP_SCOPED_LIFECYCLE_V1,
+        CAPABILITY_QUERY_PAGE_BYTES_V1,
+        CAPABILITY_PL_ROUTINE_INSPECT_V1,
+        CAPABILITY_PL_ROUTINE_EXECUTE_V2
     ));
 
     public static final List<String> MULTI_SESSION_CAPABILITIES;
@@ -334,6 +351,7 @@ public final class AgentProtocol {
         mongoCapabilities.add(CAPABILITY_MONGO_BULK_WRITE);
         mongoCapabilities.add(CAPABILITY_MONGO_RENAME_COLLECTION);
         mongoCapabilities.add(CAPABILITY_MONGO_FIND_CURSOR);
+        mongoCapabilities.add(CAPABILITY_MONGO_EXACT_DOCUMENT_ID);
         MONGO_LEGACY_CAPABILITIES = Collections.unmodifiableList(mongoCapabilities);
 
         List<String> mongoMultiSessionCapabilities = new java.util.ArrayList<>(MULTI_SESSION_CAPABILITIES);
@@ -345,10 +363,12 @@ public final class AgentProtocol {
         mongoMultiSessionCapabilities.add(CAPABILITY_MONGO_BULK_WRITE);
         mongoMultiSessionCapabilities.add(CAPABILITY_MONGO_RENAME_COLLECTION);
         mongoMultiSessionCapabilities.add(CAPABILITY_MONGO_FIND_CURSOR);
+        mongoMultiSessionCapabilities.add(CAPABILITY_MONGO_EXACT_DOCUMENT_ID);
         MONGO_LEGACY_MULTI_SESSION_CAPABILITIES = Collections.unmodifiableList(mongoMultiSessionCapabilities);
 
         List<String> jdbcCapabilities = new java.util.ArrayList<>(MULTI_SESSION_CAPABILITIES);
         jdbcCapabilities.add(CAPABILITY_STRUCTURED_ERROR_V1);
+        jdbcCapabilities.add(CAPABILITY_QUERY_PAGE_BYTES_V1);
         MULTI_SESSION_JDBC_CAPABILITIES = Collections.unmodifiableList(jdbcCapabilities);
 
         List<String> jdbcAllCapabilities = new java.util.ArrayList<>(MULTI_SESSION_ALL_CAPABILITIES);
@@ -454,6 +474,14 @@ public final class AgentProtocol {
         if (!supported) return result;
         java.util.ArrayList<String> capabilities = new java.util.ArrayList<>(result.capabilities);
         capabilities.add(CAPABILITY_EXACT_METADATA_IDENTITY_V1);
+        return new HandshakeResult(result.protocolVersion, result.agentProtocolVersion, capabilities, result.plDebug);
+    }
+
+    public static HandshakeResult withOrdinaryRoutines(HandshakeResult result, boolean supported) {
+        if (!supported) return result;
+        java.util.ArrayList<String> capabilities = new java.util.ArrayList<>(result.capabilities);
+        capabilities.add(CAPABILITY_PL_ROUTINE_INSPECT_V1);
+        capabilities.add(CAPABILITY_PL_ROUTINE_EXECUTE_V2);
         return new HandshakeResult(result.protocolVersion, result.agentProtocolVersion, capabilities, result.plDebug);
     }
 

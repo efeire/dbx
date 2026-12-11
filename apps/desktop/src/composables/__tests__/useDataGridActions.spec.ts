@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   buildTableSelectSql: vi.fn(),
   buildSortedQuerySql: vi.fn(),
   executeTabSql: vi.fn(),
+  needsManualCursorRefresh: vi.fn(),
   sortTabResultLocally: vi.fn(),
   getConfig: vi.fn(),
   setExecuting: vi.fn(),
@@ -53,6 +54,8 @@ vi.mock("@/stores/connectionStore", () => ({
     getConfig: mocks.getConfig,
     ensureConnected: mocks.ensureConnected,
     metadataGenerationFor: () => mocks.metadataGeneration,
+    connectionStateRevision: () => mocks.metadataGeneration,
+    isCurrentConnectionStateRevision: (_id: string, revision: number) => revision === mocks.metadataGeneration,
     lookupLocalCompletionTables: mocks.lookupLocalCompletionTables,
   }),
 }));
@@ -60,6 +63,7 @@ vi.mock("@/stores/connectionStore", () => ({
 vi.mock("@/stores/queryStore", () => ({
   useQueryStore: () => ({
     executeTabSql: mocks.executeTabSql,
+    needsManualCursorRefresh: mocks.needsManualCursorRefresh,
     sortTabResultLocally: mocks.sortTabResultLocally,
     activeResultExecutionTarget: mocks.activeResultExecutionTarget,
     setExecuting: mocks.setExecuting,
@@ -143,6 +147,7 @@ describe("useDataGridActions", () => {
     resetRowIdLocatorStateForTests();
     vi.clearAllMocks();
     mocks.executeTabSql.mockReset();
+    mocks.needsManualCursorRefresh.mockReset().mockReturnValue(false);
     mocks.deleteSchemaCachePrefix.mockReset().mockResolvedValue(undefined);
     mocks.tabs.length = 0;
     mocks.tableOpenPageSize = 100;
@@ -158,6 +163,29 @@ describe("useDataGridActions", () => {
     mocks.lookupLocalCompletionTables.mockReturnValue([]);
     mocks.getColumns.mockResolvedValue([{ name: "id", data_type: "integer", is_nullable: false, column_default: null, is_primary_key: true, extra: null }]);
     mocks.listIndexes.mockResolvedValue([]);
+  });
+
+  it("requires a deliberate refresh before more database reads from a discarded manual cursor page", async () => {
+    const tab = tableDataTab({
+      mode: "query",
+      autoCommit: false,
+      txnSessionId: "manual-txn",
+      resultPageLimit: 2,
+      resultPageOffset: 0,
+      result: { columns: ["id"], rows: [[1], [2]], affected_rows: 0, execution_time_ms: 1, session_id: "manual-cursor", has_more: true, manual_transaction_session_id: "manual-txn" },
+    });
+    mocks.needsManualCursorRefresh.mockReturnValue(true);
+    mocks.tabs.push(tab);
+    const actions = useDataGridActions(computed(() => tab));
+
+    await actions.onPaginate(tab.id, 2, 2, undefined, undefined, true);
+    await actions.onPaginate(tab.id, 0, 2);
+    await actions.onSort(tab.id, "id", 0, "asc");
+    await actions.onReloadData(tab.id, tab.sql, undefined, undefined, undefined, undefined, undefined, "auto-refresh");
+    expect(mocks.executeTabSql).not.toHaveBeenCalled();
+
+    await actions.onReloadData(tab.id, tab.sql, undefined, undefined, undefined, undefined, undefined, "refresh");
+    expect(mocks.executeTabSql).toHaveBeenCalledExactlyOnceWith(tab.id, tab.sql, expect.objectContaining({ publicationOrigin: "refresh" }));
   });
 
   it("manual refresh starts cache deletion without waiting and builds SQL from fresh columns", async () => {
@@ -1768,14 +1796,17 @@ describe("useDataGridActions", () => {
     mocks.tabs.push(tab);
     const errorResult = { columns: ["Error"], rows: [["ERROR: relation does not exist"]], affected_rows: 0, execution_time_ms: 1, execution_error: true } as QueryTab["result"];
     mocks.buildTableSelectSql.mockImplementation(({ includeRowId }: { includeRowId?: boolean }) => Promise.resolve(includeRowId ? `SELECT ... AS "__DBX_ROWID", * FROM t` : `SELECT * FROM t`));
-    mocks.executeTabSql.mockImplementation(async () => {
-      tab.result = errorResult;
+    mocks.executeTabSql.mockImplementation(async (_id: string, sql: string) => {
+      tab.result = sql.includes("__DBX_ROWID") ? { ...errorResult!, rows: [["System column tableoid is not supported"]] } : errorResult;
+      tab.isExecuting = false;
+      return true;
     });
     const actions = useDataGridActions(computed(() => tab));
 
     await actions.onReloadData(tab.id, tab.sql, "", "", "", 100, 0, "refresh");
 
     expect(mocks.executeTabSql).toHaveBeenCalledTimes(2);
+    expect(tab.result?.rows).toEqual(errorResult?.rows);
     // 重试也失败：标记还原，后续仍按原行为注入定位器
     mocks.buildTableSelectSql.mockClear();
     await actions.onReloadData(tab.id, tab.sql, "", "", "", 100, 0, "refresh");
@@ -1837,14 +1868,17 @@ describe("useDataGridActions", () => {
     mocks.tabs.push(tab);
     const errorResult = { columns: ["Error"], rows: [["ERROR: relation does not exist"]], affected_rows: 0, execution_time_ms: 1, execution_error: true } as QueryTab["result"];
     mocks.buildTableSelectSql.mockImplementation(({ includeRowId }: { includeRowId?: boolean }) => Promise.resolve(includeRowId ? `SELECT ... AS "__DBX_ROWID", * FROM t` : `SELECT * FROM t`));
-    mocks.executeTabSql.mockImplementation(async () => {
-      tab.result = errorResult;
+    mocks.executeTabSql.mockImplementation(async (_id: string, sql: string) => {
+      tab.result = sql.includes("__DBX_ROWID") ? { ...errorResult!, rows: [["ERROR: Invalid attnum: -3"]] } : errorResult;
+      tab.isExecuting = false;
+      return true;
     });
     const actions = useDataGridActions(computed(() => tab));
 
     await actions.onSort(tab.id, "payload", 0, "asc");
 
     expect(mocks.executeTabSql).toHaveBeenCalledTimes(2);
+    expect(tab.result?.rows).toEqual(errorResult?.rows);
     // 重试也失败：标记还原，后续仍按原行为注入定位器
     mocks.buildTableSelectSql.mockClear();
     await actions.onSort(tab.id, "payload", 0, "asc");

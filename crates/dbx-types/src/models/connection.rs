@@ -36,6 +36,16 @@ pub enum ConnectionLivenessFailureKind {
 pub enum ConnectionLivenessMessage {
     /// The connection has no pools left, so the sidebar must stop showing it as connected.
     Lost { connection_id: String, failure_kind: ConnectionLivenessFailureKind },
+    /// An explicit full-connection drain detached pools from the registry. The sidebar
+    /// can still be open if another window has already reconnected.
+    Invalidated {
+        connection_id: String,
+        /// A decimal string to preserve the registry's `u64` ordering in JavaScript.
+        generation: String,
+        /// Only a non-transient runtime configuration is eligible for Web delivery.
+        #[serde(skip)]
+        eligible_for_web: bool,
+    },
     /// The transport skipped messages and must re-check every connection it currently
     /// shows as connected.
     Resync,
@@ -95,16 +105,195 @@ pub struct ConnectionTestResult {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_info: Option<DatabaseConnectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_connect_variant: Option<OracleConnectVariant>,
 }
 
 impl ConnectionTestResult {
     pub fn success(message: impl Into<String>) -> Self {
-        Self { message: message.into(), database_info: None }
+        Self { message: message.into(), database_info: None, oracle_connect_variant: None }
     }
 
     pub fn with_database_info(mut self, database_info: Option<DatabaseConnectionInfo>) -> Self {
         self.database_info = database_info;
         self
+    }
+
+    pub fn with_oracle_connect_variant(mut self, variant: Option<OracleConnectVariant>) -> Self {
+        self.oracle_connect_variant = variant;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleConnectVariant {
+    ServiceName,
+    Sid,
+    DescriptorServiceName,
+    DescriptorSid,
+    LegacyServiceName,
+}
+
+impl OracleConnectVariant {
+    pub fn from_config(config: &ConnectionConfig, database: &str) -> Option<Self> {
+        if config.db_type != DatabaseType::Oracle
+            || config.oracle_connection_type.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("tns"))
+            || config.connection_string.as_deref().is_some_and(|url| !url.trim().is_empty())
+            || database.trim().is_empty()
+        {
+            return None;
+        }
+        Some(match config.oracle_connection_type.as_deref() {
+            Some("sid") => Self::Sid,
+            Some("descriptor_service_name") => Self::DescriptorServiceName,
+            Some("descriptor_sid") => Self::DescriptorSid,
+            Some("legacy_service_name") => Self::LegacyServiceName,
+            _ => Self::ServiceName,
+        })
+    }
+
+    pub fn as_config_value(self) -> &'static str {
+        match self {
+            Self::ServiceName => "service_name",
+            Self::Sid => "sid",
+            Self::DescriptorServiceName => "descriptor_service_name",
+            Self::DescriptorSid => "descriptor_sid",
+            Self::LegacyServiceName => "legacy_service_name",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionConnectResult {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_connect_variant: Option<OracleConnectVariant>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisAuthMode {
+    None,
+    Password,
+    UsernamePassword,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConnectionSaveOptions {
+    pub redis_session_password_ids: Vec<String>,
+    pub oracle_mode_change_ids: Option<Vec<String>>,
+    pub conditions: Option<ConnectionSaveConditions>,
+    pub refresh_timeout_ids: Vec<String>,
+    pub refresh_timeout_values: Option<ConnectionTimeoutValues>,
+    pub browser_legacy_timeout_inheritance: HashMap<String, BrowserLegacyTimeoutInheritance>,
+    pub prepare_password_retirement: Option<PasswordRetirementRequest>,
+    pub retire_password: Option<PasswordRetirementRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordRetirementRequest {
+    pub id: String,
+    pub proof: PasswordRetirementProof,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordRetirementProof {
+    #[serde(default)]
+    pub credential_revision: Option<String>,
+    #[serde(default)]
+    pub runtime_receipt: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowserLegacyTimeoutInheritance {
+    pub revision: String,
+    pub inheritance: ConnectionTimeoutInheritance,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConnectionSaveConditions {
+    pub updates: HashMap<String, Option<String>>,
+    pub creates: Vec<String>,
+    pub deletes: HashMap<String, Option<String>>,
+    pub inheritance: HashMap<String, ConnectionTimeoutInheritance>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionTimeoutInheritance {
+    pub connect_timeout_inherit: bool,
+    pub query_timeout_inherit: bool,
+    pub write_timeout_inherit: bool,
+    pub idle_disconnect_inherit: bool,
+    pub keepalive_interval_inherit: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ConnectionSaveResult {
+    Legacy(Option<HashMap<String, Option<String>>>),
+    Guarded {
+        connections: Vec<ConnectionResponse>,
+    },
+    Refreshed {
+        timeouts: Vec<ConnectionTimeoutRefresh>,
+    },
+    PasswordRetirementPrepared {
+        #[serde(rename = "runtimeReceipt")]
+        runtime_receipt: uuid::Uuid,
+    },
+    PasswordRetired {
+        connection: Box<ConnectionResponse>,
+        #[serde(rename = "runtimeRetired")]
+        runtime_retired: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConnectionTimeoutRefresh {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_revision: Option<String>,
+    #[serde(flatten)]
+    pub values: ConnectionTimeoutValues,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConnectionTimeoutValues {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_disconnect_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keepalive_interval_secs: Option<u64>,
+}
+
+impl ConnectionTimeoutRefresh {
+    pub fn apply_to(&self, config: &mut ConnectionConfig) {
+        if let Some(seconds) = self.values.connect_timeout_secs {
+            config.connect_timeout_secs = seconds;
+        }
+        if let Some(seconds) = self.values.query_timeout_secs {
+            config.query_timeout_secs = seconds;
+        }
+        if let Some(seconds) = self.values.write_timeout_secs {
+            config.write_timeout_secs = seconds;
+        }
+        if let Some(seconds) = self.values.idle_disconnect_secs {
+            config.idle_disconnect_secs = seconds;
+        }
+        if let Some(seconds) = self.values.keepalive_interval_secs {
+            config.keepalive_interval_secs = seconds;
+        }
     }
 }
 
@@ -172,6 +361,12 @@ pub struct ConnectionWatermark {
     pub color: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SchemaVisibility {
+    pub migrate_legacy: bool,
+    pub databases: HashMap<String, HashMap<String, bool>>,
+}
+
 #[derive(Clone, Serialize, PartialEq)]
 pub struct ConnectionConfig {
     pub id: String,
@@ -200,18 +395,21 @@ pub struct ConnectionConfig {
     pub visible_database_patterns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_schemas: Option<HashMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_visibility: Option<SchemaVisibility>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub show_system_schemas: bool,
     /// Frontend navigation preference: exhaust the paginated Tables group when opened.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sidebar_auto_load_all_tables: bool,
-    /// Sidebar preference. Absent means shown; only an explicit opt-out is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_database_links: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_native_jobs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_user_admin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_extensions: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_databases: Vec<AttachedDatabaseConfig>,
     /// SQL statements executed right after the connection is established
@@ -280,6 +478,14 @@ pub struct ConnectionConfig {
     pub connection_string: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redis_connection_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_auth_mode: Option<RedisAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_sentinel_auth_mode: Option<RedisAuthMode>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redis_password_provided: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redis_sentinel_password_provided: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub redis_sentinel_master: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -670,7 +876,7 @@ pub fn default_connect_timeout_secs() -> u64 {
 pub const SPANNER_MIN_QUERY_TIMEOUT_SECS: u64 = 120;
 
 pub fn default_query_timeout_secs() -> u64 {
-    60
+    0
 }
 
 /// Writes are unlimited by default: aborting a write transaction is not a
@@ -746,16 +952,30 @@ pub struct ConnectionResponse {
     pub config: ConnectionConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jdbc_dialect: Option<JdbcDialectHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres_schema_rename_proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_retirement_proof: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub timeout_inheritance: Option<ConnectionTimeoutInheritance>,
 }
 
 impl ConnectionResponse {
     pub fn from_config(config: ConnectionConfig) -> Self {
         let jdbc_dialect = jdbc_dialect_hint(&config);
-        Self { config, jdbc_dialect }
+        Self { config, jdbc_dialect, postgres_schema_rename_proof: None, edit_revision: None, password_retirement_proof: None, timeout_inheritance: None }
     }
 
     pub fn with_jdbc_dialect(config: ConnectionConfig, jdbc_dialect: Option<JdbcDialectHint>) -> Self {
-        Self { config, jdbc_dialect }
+        Self { config, jdbc_dialect, postgres_schema_rename_proof: None, edit_revision: None, password_retirement_proof: None, timeout_inheritance: None }
+    }
+
+    pub fn with_edit_version(mut self, revision: String, inheritance: Option<ConnectionTimeoutInheritance>) -> Self {
+        self.edit_revision = Some(revision);
+        self.timeout_inheritance = inheritance;
+        self
     }
 }
 
@@ -806,6 +1026,8 @@ struct ConnectionConfigData {
     #[serde(default)]
     pub visible_schemas: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
+    pub schema_visibility: Option<SchemaVisibility>,
+    #[serde(default)]
     pub show_system_schemas: bool,
     #[serde(default)]
     pub sidebar_auto_load_all_tables: bool,
@@ -815,6 +1037,8 @@ struct ConnectionConfigData {
     pub show_native_jobs: Option<bool>,
     #[serde(default)]
     pub show_user_admin: Option<bool>,
+    #[serde(default)]
+    pub show_extensions: Option<bool>,
     #[serde(default)]
     pub attached_databases: Vec<AttachedDatabaseConfig>,
     #[serde(default)]
@@ -859,6 +1083,14 @@ struct ConnectionConfigData {
     pub connection_string: Option<String>,
     #[serde(default)]
     pub redis_connection_mode: Option<String>,
+    #[serde(default)]
+    pub redis_auth_mode: Option<RedisAuthMode>,
+    #[serde(default)]
+    pub redis_sentinel_auth_mode: Option<RedisAuthMode>,
+    #[serde(default)]
+    pub redis_password_provided: bool,
+    #[serde(default)]
+    pub redis_sentinel_password_provided: bool,
     #[serde(default)]
     pub redis_sentinel_master: String,
     #[serde(default)]
@@ -941,11 +1173,13 @@ impl From<ConnectionConfigData> for ConnectionConfig {
             visible_databases: data.visible_databases,
             visible_database_patterns: data.visible_database_patterns,
             visible_schemas: data.visible_schemas,
+            schema_visibility: data.schema_visibility,
             show_system_schemas: data.show_system_schemas,
             sidebar_auto_load_all_tables: data.sidebar_auto_load_all_tables,
             show_database_links: data.show_database_links,
             show_native_jobs: data.show_native_jobs,
             show_user_admin: data.show_user_admin,
+            show_extensions: data.show_extensions,
             attached_databases: data.attached_databases,
             init_script: data.init_script,
             color: data.color,
@@ -968,6 +1202,10 @@ impl From<ConnectionConfigData> for ConnectionConfig {
             oracle_oci_tns_admin: data.oracle_oci_tns_admin,
             connection_string: data.connection_string,
             redis_connection_mode: data.redis_connection_mode,
+            redis_auth_mode: data.redis_auth_mode,
+            redis_sentinel_auth_mode: data.redis_sentinel_auth_mode,
+            redis_password_provided: data.redis_password_provided,
+            redis_sentinel_password_provided: data.redis_sentinel_password_provided,
             redis_sentinel_master: data.redis_sentinel_master,
             redis_sentinel_nodes: data.redis_sentinel_nodes,
             redis_sentinel_username: data.redis_sentinel_username,
@@ -1291,6 +1529,22 @@ impl ConnectionConfig {
 
     pub fn canonicalized(&self) -> Self {
         let mut config = self.clone();
+        if config.db_type == DatabaseType::Redis {
+            if matches!(config.redis_auth_mode, Some(RedisAuthMode::None | RedisAuthMode::Password)) {
+                config.username.clear();
+            }
+            if config.redis_auth_mode == Some(RedisAuthMode::None) {
+                config.password.clear();
+                config.redis_password_provided = false;
+            }
+            if matches!(config.redis_sentinel_auth_mode, Some(RedisAuthMode::None | RedisAuthMode::Password)) {
+                config.redis_sentinel_username.clear();
+            }
+            if config.redis_sentinel_auth_mode == Some(RedisAuthMode::None) {
+                config.redis_sentinel_password.clear();
+                config.redis_sentinel_password_provided = false;
+            }
+        }
         if config.uses_mongodb_oidc() {
             config.password.clear();
             config.driver_profile = Some("mongodb".to_string());
@@ -1305,7 +1559,9 @@ impl ConnectionConfig {
                 ext.insert("portExplicit".to_string(), serde_json::Value::Bool(true));
                 config.external_config = Some(serde_json::Value::Object(ext));
             }
-            if sqlserver_legacy_compatibility_param(config.url_params.as_deref()) {
+            if sqlserver_legacy_compatibility_param(config.url_params.as_deref())
+                && sqlserver_encryption_mode(config.url_params.as_deref()) == Ok(SqlServerEncryption::NotRequired)
+            {
                 config.driver_profile = Some("sqlserver-legacy".to_string());
                 config.driver_label = Some("SQL Server legacy compatibility component".to_string());
                 config.url_params = without_sqlserver_legacy_compatibility_param(config.url_params.as_deref());
@@ -1993,7 +2249,11 @@ fn redis_url_params_enable_insecure(params: Option<&str>) -> bool {
 }
 
 fn sqlserver_url_param_parts(params: Option<&str>) -> Vec<(Option<char>, &str)> {
-    let source = params.unwrap_or("").trim().trim_start_matches('?');
+    split_sqlserver_url_params(params.unwrap_or("").trim().trim_start_matches('?')).0
+}
+
+/// Splits SQL Server URL parameters after the optional query prefix and reports an unclosed brace.
+pub fn split_sqlserver_url_params(source: &str) -> (Vec<(Option<char>, &str)>, bool) {
     let mut parts = Vec::new();
     let mut separator = None;
     let mut start = 0;
@@ -2018,7 +2278,7 @@ fn sqlserver_url_param_parts(params: Option<&str>) -> Vec<(Option<char>, &str)> 
     }
 
     parts.push((separator, &source[start..]));
-    parts
+    (parts, in_braces)
 }
 
 /// Returns the value of a SQL Server URL parameter. Keys match case-insensitively and the last
@@ -2051,6 +2311,38 @@ pub fn sqlserver_url_instance_name(params: Option<&str>) -> Result<Option<String
         return Err("Invalid SQL Server instanceName URL parameter".to_owned());
     }
     Ok((!name.is_empty()).then_some(name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlServerEncryption {
+    Automatic,
+    Required,
+    NotRequired,
+}
+
+pub fn sqlserver_encryption_mode(params: Option<&str>) -> Result<SqlServerEncryption, String> {
+    let mut selected = None;
+    for (_, part) in sqlserver_url_param_parts(params) {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let key = percent_decode_str(key.trim()).decode_utf8_lossy();
+        let key = key.trim();
+        if !key.eq_ignore_ascii_case("encrypt") && !key.eq_ignore_ascii_case("sqlserverEncryption") {
+            continue;
+        }
+        let value = value.trim();
+        let value = value.strip_prefix('{').and_then(|value| value.strip_suffix('}')).unwrap_or(value);
+        let value = percent_decode_str(value).decode_utf8_lossy();
+        let mode = match value.trim().to_ascii_lowercase().as_str() {
+            "required" | "require" | "true" | "1" | "on" | "yes" => SqlServerEncryption::Required,
+            "disabled" | "disable" | "false" | "0" | "off" | "no" => SqlServerEncryption::NotRequired,
+            _ => return Err("Unsupported native SQL Server encrypt setting. Use true or false.".into()),
+        };
+        if selected.is_some_and(|previous| previous != mode) {
+            return Err("Conflicting SQL Server encryption parameters. Set encrypt to true or false.".into());
+        }
+        selected = Some(mode);
+    }
+    Ok(selected.unwrap_or(SqlServerEncryption::Automatic))
 }
 
 fn sqlserver_legacy_compatibility_part(part: &str) -> bool {
@@ -3391,8 +3683,8 @@ mod tests {
         database_info_from_protocol_value, default_query_timeout_secs, default_redis_key_separator,
         default_ssh_connect_timeout_secs, sqlserver_legacy_compatibility_param,
         without_sqlserver_legacy_compatibility_param, ConnectionConfig, ConnectionResponse, ConnectionTestResult,
-        DatabaseConnectionInfo, DatabaseType, IdentifierCase, ProductionBadgeScope, ProxyTunnelConfig, ProxyType,
-        TransportLayerConfig,
+        DatabaseConnectionInfo, DatabaseType, IdentifierCase, OracleConnectVariant, ProductionBadgeScope,
+        ProxyTunnelConfig, ProxyType, TransportLayerConfig,
     };
 
     #[test]
@@ -3428,8 +3720,8 @@ mod tests {
     }
 
     #[test]
-    fn default_query_timeout_is_sixty_seconds() {
-        assert_eq!(default_query_timeout_secs(), 60);
+    fn default_query_timeout_is_unlimited() {
+        assert_eq!(default_query_timeout_secs(), 0);
     }
 
     #[test]
@@ -3452,6 +3744,11 @@ mod tests {
         assert_eq!(value["databaseInfo"]["productName"], "H2");
         assert_eq!(value["databaseInfo"]["unquotedIdentifierCase"], "upper");
         assert!(value["databaseInfo"].get("driverName").is_none());
+        assert!(value.get("oracleConnectVariant").is_none());
+
+        let oracle = ConnectionTestResult::success("Connection successful")
+            .with_oracle_connect_variant(Some(OracleConnectVariant::DescriptorSid));
+        assert_eq!(serde_json::to_value(oracle).unwrap()["oracleConnectVariant"], "descriptor_sid");
     }
 
     #[test]
@@ -3617,7 +3914,7 @@ mod tests {
             "id": "sidebar", "name": "Sidebar", "db_type": "oracle", "host": "localhost",
             "port": 1521, "username": "test", "password": ""
         });
-        for field in ["show_database_links", "show_native_jobs", "show_user_admin"] {
+        for field in ["show_database_links", "show_native_jobs", "show_user_admin", "show_extensions"] {
             let legacy: ConnectionConfig = serde_json::from_value(base.clone()).unwrap();
             assert!(serde_json::to_value(legacy).unwrap().get(field).is_none());
             for visible in [true, false] {
@@ -3626,6 +3923,26 @@ mod tests {
                 let config: ConnectionConfig = serde_json::from_value(value).unwrap();
                 assert_eq!(serde_json::to_value(config).unwrap()[field], serde_json::json!(visible));
             }
+        }
+    }
+
+    #[test]
+    fn schema_visibility_round_trips_legacy_and_initialized_databases() {
+        let base = serde_json::json!({
+            "id": "schema", "name": "Schema", "db_type": "oracle", "host": "localhost",
+            "port": 1521, "username": "test", "password": ""
+        });
+        let legacy: ConnectionConfig = serde_json::from_value(base.clone()).unwrap();
+        assert!(legacy.schema_visibility.is_none());
+        assert!(serde_json::to_value(legacy).unwrap().get("schema_visibility").is_none());
+        for migrate_legacy in [true, false] {
+            let mut input = base.clone();
+            input["schema_visibility"] = serde_json::json!({
+                "migrate_legacy": migrate_legacy,
+                "databases": {"empty": {}, "ORCL": {"APP": true, "SYS": false}}
+            });
+            let config: ConnectionConfig = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(config).unwrap()["schema_visibility"], input["schema_visibility"]);
         }
     }
 
@@ -3651,10 +3968,12 @@ mod tests {
             visible_databases: None,
             visible_database_patterns: None,
             visible_schemas: None,
+            schema_visibility: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
             show_native_jobs: None,
+            show_extensions: None,
             show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
@@ -3678,6 +3997,10 @@ mod tests {
             redis_sentinel_master: String::new(),
             redis_sentinel_nodes: String::new(),
             redis_sentinel_username: String::new(),
+            redis_auth_mode: None,
+            redis_sentinel_auth_mode: None,
+            redis_password_provided: false,
+            redis_sentinel_password_provided: false,
             redis_sentinel_password: String::new(),
             redis_sentinel_tls: false,
             redis_cluster_nodes: String::new(),
@@ -4536,6 +4859,21 @@ mod tests {
             without_sqlserver_legacy_compatibility_param(Some(params)).as_deref(),
             Some("applicationName={DBX}}; Client};encrypt=false")
         );
+    }
+
+    #[test]
+    fn sqlserver_legacy_migration_does_not_drop_a_conflicting_encryption_requirement() {
+        let params = "encrypt=true;sqlserverEncryption=disabled;applicationName={DBX; Client}";
+        let mut config = mysql_config("fixture", "fixture", Some("master"));
+        config.db_type = DatabaseType::SqlServer;
+        config.driver_profile = Some("sqlserver".to_string());
+        config.url_params = Some(params.to_owned());
+
+        let canonical = config.canonicalized();
+
+        assert_eq!(canonical.driver_profile.as_deref(), Some("sqlserver"));
+        assert_eq!(canonical.url_params.as_deref(), Some(params));
+        assert!(super::sqlserver_encryption_mode(canonical.url_params.as_deref()).is_err());
     }
 
     #[test]

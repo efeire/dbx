@@ -7,6 +7,7 @@ import type { AppThemeMode } from "@/lib/app/appTheme";
 import type { SavedSqlEditorPositionsUpdate } from "@/lib/app/savedSqlEditorPosition";
 import type { CreateTableDialectOptions } from "@/lib/table/starrocksPhysicalOptions";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { notifySavedSqlLibraryChanged } from "@/lib/savedSql/savedSqlLibraryEvents";
 import { Channel, Resource } from "@tauri-apps/api/core";
 import { SnapshotCompletionError, unwrapSnapshotCompletion } from "@/lib/export/snapshotCompletion";
@@ -24,6 +25,31 @@ import type { PlDebugBootstrap, PlDebugSessionRef, PlDebugStartIntent, PlDebugOp
 import type { PlDebugInspectRequest, PlDebugInspectResult, PlDebugCompileIntent, PlDebugCompileRef, PlDebugCompileReceipt } from "@/lib/debug/plDebugProtocol";
 import type { SqlStatementSyntaxDialect } from "@/lib/sql/sqlParameters";
 import { HOST_OBSERVATION_EVENT, HOST_OBSERVATION_GAP_EVENT, type PluginHostObservationEvent, type PluginHostObservationGap } from "@/types/pluginObservation";
+
+import type { PlRoutineCancelScope, PlRoutineInspectRequest, PlRoutineInspectResult, PlRoutineExecuteRequest, PlRoutineSnapshot, PlRoutineResultPage } from "./pl-routine";
+
+export function plRoutineSupports(connectionId: string, database: string): Promise<boolean> {
+  return invoke("pl_routine_supports", { connectionId, database });
+}
+
+export function plRoutineInspect(request: PlRoutineInspectRequest): Promise<PlRoutineInspectResult> {
+  return invoke("pl_routine_inspect", { request });
+}
+export function plRoutineExecute(request: PlRoutineExecuteRequest): Promise<PlRoutineSnapshot> {
+  return invokeBackend("pl_routine_execute", { request });
+}
+export function plRoutineStatus(connectionId: string, executionId: string): Promise<PlRoutineSnapshot> {
+  return invoke("pl_routine_status", { connectionId, executionId });
+}
+export function plRoutineCancel(connectionId: string, executionId: string, scope: PlRoutineCancelScope): Promise<boolean> {
+  return invoke("pl_routine_cancel", { connectionId, executionId, scope });
+}
+export function plRoutineGetResultPage(connectionId: string, executionId: string, generation: string, resultId: string, offset: number, limit: number): Promise<PlRoutineResultPage> {
+  return invoke("pl_routine_result_page", { connectionId, executionId, generation, resultId, offset, limit });
+}
+export function plRoutineReleaseResults(connectionId: string, executionId: string): Promise<void> {
+  return invoke("pl_routine_release_results", { connectionId, executionId });
+}
 
 export function plDebugBootstrap(): Promise<PlDebugBootstrap> {
   return invoke("pl_debug_bootstrap");
@@ -69,6 +95,10 @@ export function plDebugRead(request: PlDebugReadRequest): Promise<Record<string,
   return invoke("pl_debug_read", { request });
 }
 
+export function plDebugDiscardResults(reference: PlDebugSessionRef, generation: number): Promise<void> {
+  return invoke("pl_debug_discard_results", { reference, generation });
+}
+
 export function databaseBackupCommand<T = unknown>(command: DatabaseBackupCommand): Promise<T> {
   return invoke("database_backup_command", { command });
 }
@@ -104,7 +134,7 @@ export const migrationStatus = (retry = false): Promise<MigrationPreflight> => i
 export const migrationStart = (): Promise<MigrationReport> => invoke("migration_start");
 export const migrationRetry = (): Promise<MigrationReport> => invoke("migration_retry");
 export const migrationCleanupBackups = (): Promise<void> => invoke("migration_cleanup_backups");
-import type { DetachedTabHandoff } from "@/lib/app/detachedTabHandoff";
+import type { DetachedTabHandoff, DetachedTabHandoffVersion } from "@/lib/app/detachedTabHandoff";
 import { BackendErrorException, type BackendError } from "@/lib/backend/errorUtils";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { normalizeRustMongoCommand, type MongoCommand } from "@/lib/mongo/mongoShellCommand";
@@ -127,6 +157,7 @@ async function invokeBackend<T>(command: string, args?: Record<string, unknown>)
 }
 import type {
   ConnectionConfig,
+  ConnectionConnectResult,
   ConnectionTestResult,
   DatabaseConnectionInfo,
   DatabaseInfo,
@@ -187,7 +218,7 @@ import type {
   TransactionLog,
   ExternalSqlFileVersion,
 } from "@/types/database";
-import { isTauriCommandUnavailable, normalizeConnectionTestResult } from "@/lib/connection/connectionDatabaseInfo";
+import { isTauriCommandUnavailable, normalizeConnectionConnectResult, normalizeConnectionTestResult } from "@/lib/connection/connectionDatabaseInfo";
 import type { AnnotationFile, SchemaSnapshot } from "@/docs/types";
 import type { CollectionInfo } from "@/types/database";
 import type { SidebarObjectKind } from "@/lib/database/databaseObjectCapabilities";
@@ -1246,8 +1277,12 @@ export async function listDetachedTabHandoffs(): Promise<DetachedTabHandoff[]> {
   return invoke("list_detached_tab_handoffs");
 }
 
-export async function deleteDetachedTabHandoff(tabId: string): Promise<void> {
-  return invoke("delete_detached_tab_handoff", { tabId });
+export async function deleteDetachedTabHandoff(tabId: string, expected?: DetachedTabHandoffVersion, orphan = false): Promise<boolean> {
+  return invoke("delete_detached_tab_handoff", { tabId, expected, orphan });
+}
+
+export async function clearDetachedHandoffTransaction(expected: DetachedTabHandoff): Promise<boolean> {
+  return invoke("clear_detached_handoff_transaction", { expected });
 }
 
 export async function approveDetachedWindowClose(): Promise<void> {
@@ -1914,8 +1949,17 @@ export async function salesforceCurrentUser(connectionId: string): Promise<Sales
   return invokeBackend("salesforce_current_user", { connectionId });
 }
 
-export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {
-  return invokeBackend("connect_db", { config, clientAttempt });
+export async function connectDb(config: ConnectionConfig, clientAttempt?: number, automatic?: boolean, _webAttempt?: string): Promise<string> {
+  return invokeBackend("connect_db", { config, clientAttempt, automatic });
+}
+
+export async function connectDbWithInfo(config: ConnectionConfig, clientAttempt?: number, automatic?: boolean, _webAttempt?: string): Promise<ConnectionConnectResult> {
+  try {
+    return normalizeConnectionConnectResult(await invokeBackend("connect_db_with_info", { config, clientAttempt, automatic }), config);
+  } catch (error) {
+    if (!isTauriCommandUnavailable(error, "connect_db_with_info")) throw error;
+    return { id: await connectDb(config, clientAttempt, automatic) };
+  }
 }
 
 export async function connectionDatabaseInfo(connectionId: string, database?: string): Promise<DatabaseConnectionInfo | undefined> {
@@ -1928,6 +1972,14 @@ export async function saveConnectionDatabaseInfo(connectionId: string, databaseI
     connectionId,
     databaseInfo,
   });
+}
+
+export async function capturePostgresSchemaRenameTarget(connectionId: string, endpoint: import("@/types/database").PostgresSchemaRenameEndpoint, _publicProof?: string): Promise<string | null> {
+  return invokeBackend("capture_postgres_schema_rename_target", { connectionId, endpoint });
+}
+
+export async function savePostgresSchemaRenamePreferences(connectionId: string, database: string, oldName: string, newName: string, expected: string): Promise<import("@/types/database").PostgresSchemaRenamePreferences | null> {
+  return invokeBackend("save_postgres_schema_rename_preferences", { update: { connectionId, database, oldName, newName, expected } });
 }
 
 export interface WriteUnlockState {
@@ -1952,8 +2004,10 @@ export async function connectionFinalProxyPort(config: ConnectionConfig): Promis
   return invokeBackend("connection_final_proxy_port", { config });
 }
 
-export async function disconnectDb(connectionId: string, clientAttempt?: number): Promise<void> {
-  return invokeBackend("disconnect_db", { connectionId, clientAttempt });
+export async function disconnectDb(connectionId: string, clientAttempt?: number, options?: { forgetSessionCredential?: boolean; requestAttempt?: number; protectTransactions?: boolean; forgetSessionPassword?: boolean; checkTransactionsOnly?: boolean }): Promise<void> {
+  const { forgetSessionCredential, requestAttempt, ...guard } = options ?? {};
+  const userClose = requestAttempt == null ? undefined : { forgetSessionCredential: forgetSessionCredential === true, requestAttempt };
+  return invokeBackend("disconnect_db", { connectionId, clientAttempt, ...guard, ...(userClose ? { userClose } : {}) });
 }
 
 export async function sessionCredentialStatus(connectionId: string): Promise<boolean> {
@@ -1995,8 +2049,8 @@ export async function connectionIdentifierQuote(connectionId: string, database?:
   return quote ?? undefined;
 }
 
-export async function closeDatabaseConnection(connectionId: string, database: string): Promise<boolean> {
-  return invoke("close_database_connection", { connectionId, database });
+export async function closeDatabaseConnection(connectionId: string, database: string, options?: { checkTransactionsOnly: boolean }): Promise<boolean> {
+  return invokeBackend("close_database_connection", { connectionId, database, ...options });
 }
 
 export async function listDatabases(connectionId: string): Promise<DatabaseInfo[]> {
@@ -2145,6 +2199,7 @@ export async function listObjects(
     executionId,
     ...(readOptions?.identityMode ? { identityMode: readOptions.identityMode } : {}),
     ...(readOptions?.lightweight !== undefined ? { lightweight: readOptions.lightweight } : {}),
+    ...(readOptions?.directoryPage ? { directoryPage: true } : {}),
     ...(options === true ? { exactIdentity: true } : {}),
   });
 }
@@ -2179,12 +2234,12 @@ export async function getEventInfo(connectionId: string, database: string, schem
   return invoke("get_event_info", { connectionId, database, schema, name });
 }
 
-export async function listSchemas(connectionId: string, database: string, applyVisibleFilter = false): Promise<string[]> {
-  return invoke("list_schemas", { connectionId, database, applyVisibleFilter });
+export async function listSchemas(connectionId: string, database: string, applyVisibleFilter = false, showSystemSchemas?: boolean): Promise<string[]> {
+  return invoke("list_schemas", { connectionId, database, applyVisibleFilter, ...(showSystemSchemas === undefined ? {} : { showSystemSchemas }) });
 }
 
-export async function listSchemaInfos(connectionId: string, database: string): Promise<SchemaInfo[]> {
-  return invoke("list_schema_infos", { connectionId, database });
+export async function listSchemaInfos(connectionId: string, database: string, showSystemSchemas?: boolean): Promise<SchemaInfo[]> {
+  return invoke("list_schema_infos", { connectionId, database, ...(showSystemSchemas === undefined ? {} : { showSystemSchemas }) });
 }
 
 export async function getCustomTypeDetails(connectionId: string, database: string, schema: string, name: string): Promise<CustomTypeDetails> {
@@ -2200,11 +2255,11 @@ export function nativeJobList(request: NativeJobListRequest): Promise<NativeJobL
 export function nativeJobReferences(request: NativeJobReferenceListRequest): Promise<NativeJobReferenceCatalog> {
   return invokeBackend("native_job_references", { request });
 }
-export function nativeJobRead(target: NativeJobRef): Promise<NativeJobDetails> {
-  return invokeBackend("native_job_read", { target });
+export function nativeJobRead(target: NativeJobRef, pageScope?: { schema: string; kind: "scheduler" | "legacy"; schedulerCategory?: "regular" | "lightweight" | "in-memory" }): Promise<NativeJobDetails> {
+  return invokeBackend("native_job_read", pageScope ? { target, pageScope } : { target });
 }
-export function nativeJobPrepare(mutation: NativeJobRequest): Promise<NativeJobPreparedPlan> {
-  return invokeBackend("native_job_prepare", { mutation });
+export function nativeJobPrepare(mutation: NativeJobRequest, pageScope?: { schema: string; kind: "scheduler" | "legacy"; schedulerCategory?: "regular" | "lightweight" | "in-memory" }): Promise<NativeJobPreparedPlan> {
+  return invokeBackend("native_job_prepare", pageScope ? { mutation, pageScope } : { mutation });
 }
 export function nativeJobApply(planId: string): Promise<NativeJobOperationStatus> {
   return invokeBackend("native_job_apply", { planId });
@@ -2361,6 +2416,7 @@ export async function executeMulti(
     preserveExplicitTransaction?: boolean;
     /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
     reportCompilationErrors?: boolean;
+    passwordChangeReceipt?: string;
   },
 ): Promise<QueryResult[]> {
   const diagnosticsEnabled = isDebugLoggingEnabled();
@@ -2539,8 +2595,8 @@ export async function executeBatch(connectionId: string, database: string, state
   });
 }
 
-export async function executeScript(connectionId: string, database: string, sql: string, schema?: string): Promise<QueryResult> {
-  return invoke("execute_script", { connectionId, database, sql, schema });
+export async function executeScript(connectionId: string, database: string, sql: string, schema?: string, timeoutSecs?: number): Promise<QueryResult> {
+  return invoke("execute_script", { connectionId, database, sql, schema, timeoutSecs });
 }
 
 export async function executeScriptWith2pc(connectionId: string, database: string, statements: string[], schema?: string, destructiveConfirmed = false): Promise<TransactionLog> {
@@ -2553,7 +2609,7 @@ export async function executeScriptWith2pc(connectionId: string, database: strin
   });
 }
 
-export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
+export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[], timeoutSecs?: number): Promise<QueryResult> {
   return invoke("execute_in_transaction", {
     connectionId,
     database,
@@ -2561,11 +2617,12 @@ export async function executeInTransaction(connectionId: string, database: strin
     schema,
     catalog,
     boundStatements,
+    timeoutSecs,
   });
 }
 
-export async function beginManualTransaction(connectionId: string, database: string, schema?: string, catalog?: string): Promise<string> {
-  return invokeBackend("begin_manual_transaction", { connectionId, database, schema, catalog });
+export async function beginManualTransaction(connectionId: string, database: string, schema?: string, catalog?: string, workspaceClientSessionId?: string): Promise<string> {
+  return invokeBackend("begin_manual_transaction", { connectionId, database, schema, catalog, ...(workspaceClientSessionId === undefined ? {} : { workspaceClientSessionId }) });
 }
 
 export async function executeInManualTransaction(
@@ -3315,8 +3372,8 @@ export async function exportDocsHtml(filePath: string, snapshot: SchemaSnapshot,
   return invoke("docs_export_html", { filePath, snapshot, annotations, lang });
 }
 
-export async function saveConnections(configs: ConnectionConfig[], removedIds: string[] = []): Promise<void> {
-  return invoke("save_connections", { configs, removedIds });
+export async function saveConnections(configs: ConnectionConfig[], removedIds: string[] = [], options?: import("@/types/database").ConnectionSaveOptions): Promise<import("@/types/database").ConnectionSaveResult> {
+  return invoke("save_connections", { configs, removedIds, options });
 }
 
 export async function loadConnections(legacySidebarShowUserAdmin?: boolean): Promise<ConnectionConfig[]> {
@@ -5280,6 +5337,7 @@ export async function hbaseDeleteTable(connectionId: string, namespace: string, 
 export interface DocumentQueryResult {
   documents: any[];
   raw_documents?: string[];
+  mongo_write_source?: string;
   extended_documents?: any[];
   total: number;
   total_is_exact?: boolean;
@@ -5740,7 +5798,7 @@ export async function mongoInsertDocument(connectionId: string, database: string
   return documentInsertDocument(connectionId, database, collection, docJson, routing);
 }
 
-export async function documentInsertDocument(connectionId: string, database: string, collection: string, docJson: string, routing?: string, preserveBsonTypes?: boolean): Promise<string> {
+export async function documentInsertDocument(connectionId: string, database: string, collection: string, docJson: string, routing?: string, preserveBsonTypes?: boolean, mongoWriteSource?: string): Promise<string> {
   return invoke("document_insert_document", {
     connectionId,
     database,
@@ -5748,6 +5806,7 @@ export async function documentInsertDocument(connectionId: string, database: str
     docJson,
     routing,
     preserveBsonTypes,
+    mongoWriteSource,
   });
 }
 
@@ -5761,11 +5820,11 @@ export async function mongoInsertDocuments(connectionId: string, database: strin
   return { affected_rows: affectedRows };
 }
 
-export async function mongoUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string): Promise<number> {
-  return documentUpdateDocument(connectionId, database, collection, id, docJson, routing);
+export async function mongoUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string, mongoWriteSource?: string): Promise<number> {
+  return documentUpdateDocument(connectionId, database, collection, id, docJson, routing, mongoWriteSource);
 }
 
-export async function documentUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string): Promise<number> {
+export async function documentUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string, mongoWriteSource?: string): Promise<number> {
   return invoke("document_update_document", {
     connectionId,
     database,
@@ -5773,6 +5832,7 @@ export async function documentUpdateDocument(connectionId: string, database: str
     id,
     docJson,
     routing,
+    mongoWriteSource,
   });
 }
 
@@ -5827,11 +5887,11 @@ export async function mongoUpdateDocuments(connectionId: string, database: strin
   return { affected_rows: affectedRows };
 }
 
-export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string): Promise<number> {
-  return documentDeleteDocument(connectionId, database, collection, id, routing);
+export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, mongoWriteSource?: string): Promise<number> {
+  return documentDeleteDocument(connectionId, database, collection, id, routing, undefined, mongoWriteSource);
 }
 
-export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, documentType?: string): Promise<number> {
+export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, documentType?: string, mongoWriteSource?: string): Promise<number> {
   return invoke("document_delete_document", {
     connectionId,
     database,
@@ -5839,6 +5899,7 @@ export async function documentDeleteDocument(connectionId: string, database: str
     id,
     routing,
     documentType,
+    mongoWriteSource,
   });
 }
 
@@ -6967,6 +7028,12 @@ export interface DatabaseExportSelectedObject {
   signature?: string;
 }
 
+export interface PlannedDatabaseExportFile {
+  path: string;
+  role: "definition" | "data";
+  objects: DatabaseExportSelectedObject[];
+}
+
 export interface DatabaseExportRequest {
   exportId: string;
   connectionId: string;
@@ -6976,6 +7043,7 @@ export interface DatabaseExportRequest {
   selectedTables?: string[];
   /** Typed object browser selection; takes precedence over `selectedTables`, and an empty list is rejected. */
   selectedObjects?: DatabaseExportSelectedObject[];
+  exactObjectSelection?: boolean;
   excludedTables?: string[];
   includeStructure: boolean;
   includeData: boolean;
@@ -6993,6 +7061,15 @@ export interface DatabaseExportRequest {
   snapshotSessionId?: string;
   batchSize: number;
   splitMaxMb?: number;
+  objectOutput?: {
+    destination: "directory" | "zip";
+    mergePackageBody?: boolean;
+  };
+  sqlOptions?: {
+    includeGrants?: boolean;
+    includeStorage?: boolean;
+    omitSourceSchema?: boolean;
+  };
   /**
    * Cap each exported table at this many data rows (#14750). `undefined` keeps
    * the unlimited behavior; the backend rejects zero.
@@ -7127,6 +7204,7 @@ export interface QueryResultExportRequest {
   clientSessionId?: string;
   /** MySQL source session, borrowed while streaming without transferring ownership. */
   sourceClientSessionId?: string;
+  sourceClientSessionToken?: string;
   /** Open manual transaction to read through, so the export sees its uncommitted changes. */
   txnSessionId?: string;
   executionId?: string;
@@ -7154,7 +7232,13 @@ export interface QueryResultExportRequest {
   primaryKeys?: string[];
 }
 
+const activeTableExports = new Map<string, { started: Promise<boolean>; cancelRequested: boolean }>();
+
 export async function startTableExport(request: TableExportRequest, onProgress: (progress: TableExportProgress) => void, reportCompletion = false): Promise<TableExportProgress> {
+  if (activeTableExports.has(request.exportId)) throw new BackendErrorException("A table export with this ID is already running");
+  let finishStarting: (accepted: boolean) => void = () => {};
+  const operation = { started: new Promise<boolean>((resolve) => (finishStarting = resolve)), cancelRequested: false };
+  activeTableExports.set(request.exportId, operation);
   let unlisten: UnlistenFn | undefined;
   let invoked = false;
   let settled = false;
@@ -7173,22 +7257,40 @@ export async function startTableExport(request: TableExportRequest, onProgress: 
     callback();
   };
 
+  let accepted = false;
   try {
-    unlisten = await listen<TableExportProgress>("table-export-progress", (event) => {
-      if (event.payload.exportId !== request.exportId) return;
-      onProgress(event.payload);
-      if (event.payload.status === "Unknown") {
-        finish(() => rejectTerminal(new SnapshotCompletionError("unknown", event.payload.errorMessage || "Export cleanup completion was not confirmed")));
-      } else if (event.payload.status === "Done" || event.payload.status === "Error" || event.payload.status === "Cancelled") {
-        if (event.payload.status === "Error") {
-          finish(() => rejectTerminal(new BackendErrorException(event.payload.errorMessage || "Export failed")));
-        } else {
-          finish(() => resolveTerminal(event.payload));
-        }
+    try {
+      unlisten = await listen<TableExportProgress>(
+        "table-export-progress",
+        (event) => {
+          if (event.payload.exportId !== request.exportId) return;
+          onProgress(event.payload);
+          if (event.payload.status === "Unknown") {
+            finish(() => rejectTerminal(new SnapshotCompletionError("unknown", event.payload.errorMessage || "Export cleanup completion was not confirmed")));
+          } else if (event.payload.status === "Done" || event.payload.status === "Error" || event.payload.status === "Cancelled") {
+            if (event.payload.status === "Error") {
+              finish(() => rejectTerminal(new BackendErrorException(event.payload.errorMessage || "Export failed")));
+            } else {
+              finish(() => resolveTerminal(event.payload));
+            }
+          }
+        },
+        { target: { kind: "WebviewWindow", label: getCurrentWebviewWindow().label } },
+      );
+      if (operation.cancelRequested) {
+        const cancelled: TableExportProgress = { exportId: request.exportId, tableName: request.tableName, rowsExported: 0, totalRows: null, status: "Cancelled" };
+        finish(() => {
+          onProgress(cancelled);
+          resolveTerminal(cancelled);
+        });
+      } else {
+        invoked = true;
+        await invoke("start_table_export", { request });
+        accepted = true;
       }
-    });
-    invoked = true;
-    await invoke("start_table_export", { request });
+    } finally {
+      finishStarting(accepted);
+    }
     return await terminalProgress;
   } catch (error) {
     if (!settled) {
@@ -7199,10 +7301,18 @@ export async function startTableExport(request: TableExportRequest, onProgress: 
       throw new SnapshotCompletionError("failed", error instanceof Error ? error.message : String(error));
     }
     throw error instanceof BackendErrorException ? error : new BackendErrorException(error);
+  } finally {
+    activeTableExports.delete(request.exportId);
   }
 }
 
 export async function cancelTableExport(exportId: string): Promise<void> {
+  // The native side only accepts cancellation for an active task. Let this
+  // window finish registering its invocation before forwarding an early click.
+  const operation = activeTableExports.get(exportId);
+  if (!operation) return;
+  operation.cancelRequested = true;
+  if (!(await operation.started)) return;
   return invoke("cancel_table_export", { exportId });
 }
 
@@ -7267,6 +7377,10 @@ export async function createQueryResultTempFile(extension = "xlsx"): Promise<str
 
 export async function beginDatabaseBackupSnapshot(connectionId: string, database: string, exportId?: string): Promise<DatabaseBackupSnapshot> {
   return invoke("begin_database_backup_snapshot", { connectionId, database, exportId: exportId || null });
+}
+
+export function planDatabaseObjectExport(request: DatabaseExportRequest): Promise<PlannedDatabaseExportFile[]> {
+  return invoke("plan_database_object_export", { request });
 }
 
 export async function exportDatabaseSql(request: DatabaseExportRequest, onProgress: (progress: ExportProgress) => void, reportCompletion = false): Promise<void> {

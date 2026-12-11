@@ -1052,6 +1052,8 @@ export function editorFontTheme(EditorView: typeof import("@codemirror/view").Ed
 }
 
 export function buildSqlCompletionThemeRules(): CodeMirrorStyleSpec {
+  // QueryEditor mounts completion tooltips outside the editor subtree.
+  const completionFontSize = `var(${EDITOR_FONT_SIZE_CSS_VAR}, var(--dbx-code-font-size, 13px))`;
   return {
     ".cm-tooltip.cm-tooltip-autocomplete": {
       background: "var(--popover)",
@@ -1090,15 +1092,36 @@ export function buildSqlCompletionThemeRules(): CodeMirrorStyleSpec {
       borderRadius: "var(--dbx-radius-sm)",
       color: "var(--popover-foreground)",
       display: "flex",
-      fontSize: `clamp(12px, var(${EDITOR_FONT_SIZE_CSS_VAR}, 13px), 14px)`,
+      fontSize: completionFontSize,
       fontWeight: "520",
-      height: "28px",
+      height: "max(28px, calc(1.5em + 8px))",
       letterSpacing: "0",
-      lineHeight: "28px",
+      lineHeight: "1.5",
       overflow: "hidden",
       padding: "0 10px !important",
       textOverflow: "clip",
       transition: "background-color 90ms ease, color 90ms ease",
+      whiteSpace: "nowrap",
+    },
+    ".cm-tooltip.cm-tooltip-autocomplete completion-section": {
+      borderBottom: "1px solid var(--border)",
+      color: "var(--muted-foreground)",
+      display: "block",
+      fontFamily: "var(--dbx-reading-font-family, inherit)",
+      fontSize: "var(--dbx-reading-font-size, 12px)",
+      lineHeight: "max(24px, 1.5em)",
+      opacity: "1",
+      overflow: "hidden",
+      padding: "0 12px",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    },
+    ".dbx-completion-source-prefix": {
+      color: "var(--muted-foreground)",
+      flex: "0 1 auto",
+      maxWidth: "45%",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
       whiteSpace: "nowrap",
     },
     ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
@@ -1201,7 +1224,7 @@ export function buildSqlCompletionThemeRules(): CodeMirrorStyleSpec {
       color: "inherit",
       flex: "0 1 auto",
       fontFamily: `var(${EDITOR_FONT_FAMILY_CSS_VAR}, var(--font-mono, monospace))`,
-      fontSize: `clamp(12px, var(${EDITOR_FONT_SIZE_CSS_VAR}, 13px), 14px)`,
+      fontSize: completionFontSize,
       fontWeight: "520",
       letterSpacing: "0",
       minWidth: "8ch",
@@ -1217,7 +1240,7 @@ export function buildSqlCompletionThemeRules(): CodeMirrorStyleSpec {
     ".cm-completionDetail": {
       color: colorMixValue("var(--muted-foreground)", "color-mix(in oklch, var(--popover-foreground) 68%, var(--popover))"),
       fontFamily: `var(${EDITOR_FONT_FAMILY_CSS_VAR}, var(--font-mono, monospace))`,
-      fontSize: `clamp(11px, calc(var(${EDITOR_FONT_SIZE_CSS_VAR}, 13px) - 1px), 13px)`,
+      fontSize: `calc(${completionFontSize} - 1px)`,
       fontWeight: "500",
       fontStyle: "normal",
       flex: "1 1 0",

@@ -8,6 +8,7 @@ import { createI18n } from "vue-i18n";
 import { createApp, h, nextTick, reactive, ref } from "vue";
 import { TAB_WINDOW_TRANSFER, type useTabWindowTransfer } from "@/composables/useTabWindowTransfer";
 import EditorGroupTabBar from "../EditorGroupTabBar.vue";
+import { setUiAnimationsEnabled } from "@/lib/app/appMotion";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -63,6 +64,7 @@ function mountBar(groupId: string, tabs: ReturnType<ReturnType<typeof useQuerySt
       locale: "en",
       messages: {
         en: {
+          menuCustomization: { newTab: "New tab" },
           contextMenu: {
             splitTab: "Split",
             batchCloseTabs: "Close multiple tabs",
@@ -144,6 +146,7 @@ describe("EditorGroupTabBar group behavior", () => {
   let pinia: ReturnType<typeof createPinia>;
 
   beforeEach(() => {
+    setUiAnimationsEnabled(false);
     document.body.innerHTML = "";
     vi.restoreAllMocks();
     // Pin the engine to modern capabilities: these tests assert the designed
@@ -508,7 +511,8 @@ describe("EditorGroupTabBar group behavior", () => {
     }
   });
 
-  it("only reveals a right-edge group when expansion leaves every member offscreen", async () => {
+  it.each([false, true])("reveals the first clipped tab after expanding a group (animations: %s)", async (animations) => {
+    setUiAnimationsEnabled(animations);
     const store = useQueryStore();
     const settings = useSettingsStore();
     settings.editorSettings.tabGroupMode = "connection";
@@ -521,11 +525,6 @@ describe("EditorGroupTabBar group behavior", () => {
 
     const headers = Array.from(host.querySelectorAll<HTMLButtonElement>(".tab-group-header"));
     const pgHeader = headers.find((header) => header.title === "pg-1")!;
-    pgHeader.click();
-    await settle();
-    pgHeader.click();
-    await settle();
-
     const container = host.querySelector<HTMLElement>(".app-tab-scroll")!;
     container.getBoundingClientRect = () => ({ left: 0, right: 300 }) as DOMRect;
     const pgEntries = Array.from(host.querySelectorAll<HTMLElement>('[data-tab-group-id="regular:connection:pg-1"]'));
@@ -533,40 +532,26 @@ describe("EditorGroupTabBar group behavior", () => {
     pgPills.forEach((pill, index) => {
       pill.getBoundingClientRect = () => ({ left: 320 + index * 100, right: 420 + index * 100 }) as DOMRect;
     });
-    const scrollBy = vi.fn();
-    container.scrollBy = scrollBy;
+    async function expandGroupWithFirstTabAt(left: number, right: number) {
+      pgHeader.click();
+      await settle();
+      pgPills[0]!.getBoundingClientRect = () => ({ left, right }) as DOMRect;
+      const scrollBy = vi.fn();
+      container.scrollBy = scrollBy;
+      pgHeader.click();
+      await settle();
+      if (animations) {
+        const transitionEnd = new Event("transitionend", { bubbles: true });
+        Object.defineProperty(transitionEnd, "propertyName", { value: "max-width" });
+        pgEntries[0]!.dispatchEvent(transitionEnd);
+      }
+      return scrollBy;
+    }
 
-    const transitionEnd = new Event("transitionend", { bubbles: true });
-    Object.defineProperty(transitionEnd, "propertyName", { value: "max-width" });
-    pgEntries[0]!.dispatchEvent(transitionEnd);
-
-    expect(scrollBy).toHaveBeenCalledWith({ left: 124, behavior: "smooth" });
-
-    pgHeader.click();
-    await settle();
-    pgHeader.click();
-    await settle();
-    pgPills[0]!.getBoundingClientRect = () => ({ left: 250, right: 350 }) as DOMRect;
-    const partialScrollBy = vi.fn();
-    container.scrollBy = partialScrollBy;
-    const visibleTransitionEnd = new Event("transitionend", { bubbles: true });
-    Object.defineProperty(visibleTransitionEnd, "propertyName", { value: "max-width" });
-    pgEntries[0]!.dispatchEvent(visibleTransitionEnd);
-
-    expect(partialScrollBy).toHaveBeenCalledWith({ left: 54, behavior: "smooth" });
-
-    pgHeader.click();
-    await settle();
-    pgHeader.click();
-    await settle();
-    pgPills[0]!.getBoundingClientRect = () => ({ left: 100, right: 200 }) as DOMRect;
-    const fullyVisibleScrollBy = vi.fn();
-    container.scrollBy = fullyVisibleScrollBy;
-    const fullyVisibleTransitionEnd = new Event("transitionend", { bubbles: true });
-    Object.defineProperty(fullyVisibleTransitionEnd, "propertyName", { value: "max-width" });
-    pgEntries[0]!.dispatchEvent(fullyVisibleTransitionEnd);
-
-    expect(fullyVisibleScrollBy).not.toHaveBeenCalled();
+    const behavior = animations ? "smooth" : "instant";
+    expect(await expandGroupWithFirstTabAt(320, 420)).toHaveBeenCalledWith({ left: 124, behavior });
+    expect(await expandGroupWithFirstTabAt(250, 350)).toHaveBeenCalledWith({ left: 54, behavior });
+    expect(await expandGroupWithFirstTabAt(100, 200)).not.toHaveBeenCalled();
 
     app.unmount();
     host.remove();
@@ -1046,11 +1031,9 @@ describe("EditorGroupTabBar group behavior", () => {
       const target = menuTarget === "tab" ? host.querySelector<HTMLElement>(`[data-tab-id="${closing}"]`)! : Array.from(host.querySelectorAll<HTMLButtonElement>(".tab-group-header")).find((header) => header.title === "pg-1")!;
       target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
       await settle();
-      // Current main nests tab batch actions in a submenu; the original base
-      // exposes them directly. Exercise the actual menu in either layout.
       const batchClose = Array.from(document.body.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((button) => button.textContent?.includes("Close multiple tabs"));
       if (batchClose) {
-        batchClose.click();
+        batchClose.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
         await settle();
       }
       const closeGroup = Array.from(document.body.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((button) => button.textContent?.includes("Close group"));
@@ -1067,6 +1050,39 @@ describe("EditorGroupTabBar group behavior", () => {
       store.activateTab(survivor);
       await settle();
       expect(survivorHeader.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      app.unmount();
+      host.remove();
+    }
+  });
+
+  it("closes other tabs in the invoking pane and section when clicking the bulk close row", async () => {
+    const store = useQueryStore();
+    const target = store.createTab("pg-1", "app", "Keep", "query");
+    const other = store.createTab("pg-1", "app", "Close", "query");
+    const pinned = store.createTab("pg-1", "app", "Pinned", "query");
+    const elsewhere = store.createTab("pg-1", "app", "Other pane", "query");
+    store.togglePinnedTab(pinned);
+    const mainGroup = store.groups[0];
+    store.groups = [mainGroup, { id: "second-group", tabIds: [], activeTabId: null }];
+    store.moveTabToGroup(elsewhere, "second-group");
+    const { app, host } = mountBar(
+      mainGroup.id,
+      store.tabs.filter((tab) => tab.id !== elsewhere),
+      other,
+      pinia,
+    );
+
+    try {
+      await settle();
+      host.querySelector(`[data-tab-id="${target}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      await settle();
+      const batchClose = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((button) => button.textContent === "Close multiple tabs")!;
+      batchClose.click();
+      await settle();
+      expect(new Set(store.tabs.map((tab) => tab.id))).toEqual(new Set([target, pinned, elsewhere]));
+      expect(store.activeTabId).toBe(target);
+      expect(document.querySelector("[data-dbx-context-menu]")).toBeNull();
     } finally {
       app.unmount();
       host.remove();
@@ -1099,7 +1115,7 @@ describe("EditorGroupTabBar group behavior", () => {
     expect(menu).not.toBeNull();
     Array.from(menu.querySelectorAll<HTMLButtonElement>("button"))
       .find((button) => button.textContent?.includes("Close multiple tabs"))!
-      .click();
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     await settle();
     const closeGroupItem = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((button) => button.textContent?.includes("Close group"));
     expect(closeGroupItem).toBeDefined();
@@ -1135,7 +1151,7 @@ describe("EditorGroupTabBar group behavior", () => {
     const menu = document.body.querySelector<HTMLElement>("[data-dbx-context-menu]")!;
     Array.from(menu.querySelectorAll<HTMLButtonElement>("button"))
       .find((button) => button.textContent?.includes("Close multiple tabs"))!
-      .click();
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     await settle();
     const closeGroupItem = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")).find((button) => button.textContent?.includes("Close group"));
     expect(closeGroupItem).toBeDefined();
@@ -1902,7 +1918,7 @@ describe("EditorGroupTabBar group close actions (#16437)", () => {
     const menu = await openContextMenuOn(tabEl);
     const batchClose = Array.from(menu.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.includes("Close multiple tabs"));
     expect(batchClose).toBeDefined();
-    batchClose!.click();
+    batchClose!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     await settle();
     return Array.from(document.body.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button"));
   }

@@ -42,7 +42,7 @@ import { search as cmSearch } from "@codemirror/search";
 import { useQueryEditorBatchSelection } from "./useQueryEditorBatchSelection";
 import { useQueryEditorDiagnostics } from "./useQueryEditorDiagnostics";
 import { useQueryEditorDocumentState } from "./useQueryEditorDocumentState";
-import type { QueryEditorProps } from "./queryEditorTypes";
+import type { CompletionMetadataScope, QueryEditorProps } from "./queryEditorTypes";
 import { useQueryEditorLayout } from "./useQueryEditorLayout";
 import { useQueryEditorExecution } from "./useQueryEditorExecution";
 import { useQueryEditorTextActions } from "./useQueryEditorTextActions";
@@ -52,6 +52,7 @@ import EditorSearchPanel from "./EditorSearchPanel.vue";
 import { useQuerySearchScope } from "@/composables/useQuerySearchScope";
 import EditorGotoLinePanel from "./EditorGotoLinePanel.vue";
 import SqlExecutionTargetPicker from "./SqlExecutionTargetPicker.vue";
+import DangerConfirmDialog from "./DangerConfirmDialog.vue";
 import DelimitedListDialog from "./DelimitedListDialog.vue";
 import TableStructurePeekDialog from "./TableStructurePeekDialog.vue";
 import type { TableStructurePeekInsertKind } from "./TableStructurePeekDialog.vue";
@@ -97,6 +98,7 @@ import { DEFAULT_EDITOR_SETTINGS, useSettingsStore } from "@/stores/settingsStor
 import { useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
 import { buildSelectStarExpansion, selectStarResultColumnsMatch } from "@/lib/sql/sqlCompletion";
+import { isOracleCompletionDatabase } from "@/lib/sql/oracleCompletionSession";
 
 import { sqlCompletionContextFromSemantic, sqlSemanticSelectStarIsOnlyProjection, sqlSemanticSelectStarQualifierSql, sqlSemanticSelectStarTableSources } from "@/lib/sql/semantic/completion";
 import { buildSqlSemanticModel } from "@/lib/sql/semantic/model";
@@ -164,7 +166,7 @@ import { createQueryEditorSelectionCaseShortcutBindings } from "@/lib/editor/que
 import { createQueryEditorExecutionShortcutBindings, createQueryEditorExecutionShortcutHandler, createQueryEditorPostCompositionKeyGuard } from "@/lib/editor/queryEditorExecutionShortcut";
 import { supportsPlDebugRoutine, supportsQueryEditorBlockComments, supportsSqlInListPaste } from "@/lib/database/databaseFeatureSupport";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
-import { launchPlDebug, launchPlDebugAnonymous } from "@/components/debug/plDebugLaunch";
+import { launchPlDebugFromEditor } from "@/components/debug/plDebugLaunch";
 import { normalizeLocateCandidate, queryContextObjectRoute, queryTableCandidateAtSqlPosition, resolveQueryContextCandidateDatabase, resolveQueryContextObjectTarget, type QueryContextObjectAction } from "@/lib/sql/queryCursorTableTarget";
 import * as api from "@/lib/backend/api";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
@@ -201,10 +203,9 @@ function statementDatabaseType() {
 }
 
 const COMPLETION_REMOTE_LATENCY_BUDGET_MS = 120;
-const COMPLETION_DEBOUNCE_DELAY_MS = 150;
 const COMPLETION_TRIGGER_DEFER_DELAY_MS = 50;
 const COMPLETION_TAB_RETRY_DELAY_MS = 16;
-const COMPLETION_TAB_MAX_WAIT_MS = COMPLETION_DEBOUNCE_DELAY_MS + COMPLETION_REMOTE_LATENCY_BUDGET_MS + 100;
+const COMPLETION_TAB_MAX_WAIT_MS = 370;
 // Enter waits for an in-flight completion re-query on the same budget as Tab. A
 // shorter window accepted only some of the pending queries: the rest expired and
 // turned the user's Enter into a newline while the popup was still showing the
@@ -326,6 +327,9 @@ const {
   hasManualExecutionSelection,
   requestExecute,
   requestExecuteAll,
+  requestExecuteScript,
+  scriptConfirmationOpen,
+  confirmExecuteScript,
   requestExecuteInNewResultTab,
   onPickerActiveIndexChange,
   onPickerConfirm,
@@ -338,6 +342,7 @@ const {
   editorRef,
   settingsStore,
   executionViewportOwnership,
+  isSqlScript: () => queryEditorSelectionLanguage() === "sql",
   sqlStatementParameterOptions,
   supportsMultiRangeExecution: () => queryEditorSelectionLanguage() === "sql" && (!props.databaseType || supportsExecutionTargetPicker(props.databaseType) || props.databaseType === "mongodb"),
   setPreviewRange,
@@ -1115,8 +1120,7 @@ function executeFromContextMenu() {
 
 function executeAllFromContextMenu() {
   if (!canExecuteContextSql.value) return;
-  requestExecuteAll();
-  focusEditor();
+  requestExecuteScript();
 }
 
 function executeAllWithoutClientTimeout() {
@@ -1257,6 +1261,25 @@ function resyncCaretAfterPaste(view: EditorViewType) {
     if (!view.dom.isConnected || view.state.selection.ranges.length !== 1 || view.state.selection.main.head !== pos || !view.state.selection.main.empty) return;
     view.dispatch({ selection: EditorSelection.cursor(nudged) });
     view.dispatch({ selection: EditorSelection.cursor(pos) });
+  });
+}
+
+function clampViewportAfterPaste(editor: EditorViewType) {
+  const doc = editor.state.doc;
+  const selection = editor.state.selection;
+  editor.requestMeasure({
+    key: clampViewportAfterPaste,
+    read: () => {
+      const viewportHeight = editor.scrollDOM.clientHeight;
+      if (view.value !== editor || editor.state.doc !== doc || !editor.state.selection.eq(selection) || viewportHeight <= 0) return null;
+      // CodeMirror reports block heights in scaled pixels; scrollTop uses CSS pixels.
+      // Exclude scrollPastEnd padding when keeping pasted content visible.
+      const lastLineBottom = (editor.documentPadding.top + editor.lineBlockAt(doc.length).bottom) / editor.scaleY;
+      return Math.max(0, lastLineBottom - viewportHeight);
+    },
+    write: (maxScrollTop) => {
+      if (maxScrollTop !== null && editor.scrollDOM.scrollTop > maxScrollTop) editor.scrollDOM.scrollTop = maxScrollTop;
+    },
   });
 }
 
@@ -1461,19 +1484,15 @@ const contextMenuActions: QueryEditorContextMenuActions = {
     const currentView = view.value;
     if (!currentView || !props.connectionId || !props.database) return;
     const selection = currentView.state.selection.main;
-    const selectedText = currentView.state.doc.sliceString(selection.from, selection.to);
-    const connectionTarget = {
+    void launchPlDebugFromEditor({
       connectionId: props.connectionId,
       database: props.database,
       databaseType: effectiveDatabaseTypeForConnection(connectionStore.getConfig(props.connectionId)) ?? props.databaseType,
       schema: props.schema,
-    };
-    if (!selectedText.trim() && props.debugRoutine) {
-      const { schema, name, objectType } = props.debugRoutine;
-      void launchPlDebug({ ...connectionTarget, schema: schema ?? props.schema, objectName: name, objectType });
-      return;
-    }
-    void launchPlDebugAnonymous({ ...connectionTarget, selectedText, documentText: currentView.state.doc.toString() });
+      tabId: props.tabId,
+      selection,
+      documentText: currentView.state.doc.toString(),
+    });
   },
   executeFromContextMenu,
   executeAllFromContextMenu,
@@ -1589,7 +1608,7 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
     ? []
     : createQueryEditorExecutionShortcutBindings(
         shortcuts.executeAllSql,
-        () => requestExecuteAll(),
+        () => requestExecuteScript(),
         (currentView) => shouldBlockExecutionShortcut(undefined, currentView),
         () => !props.isExecuting,
       );
@@ -1999,27 +2018,39 @@ function resultColumnsForSelectStar(target: SelectStarExpansionTarget, sql: stri
 async function expandSelectStar(target = selectStarExpansionTarget.value) {
   const currentView = view.value;
   if (!currentView || props.readOnly) return;
-  if (!target) return;
+  const database = props.database;
+  if (!target || database == null) return;
 
-  const originalDocument = currentView.state.doc.toString();
+  const originalDocument = currentView.state.doc;
+  const contextKey = () => JSON.stringify([props.tabId, props.connectionId, props.database, props.schema, props.catalog, props.databaseType, props.clientSessionId, props.txnSessionId, props.autoCommit, props.completionContextVersion]);
+  const originalContext = contextKey();
+  const isCurrent = () => view.value === currentView && !props.readOnly && currentView.state.doc === originalDocument && contextKey() === originalContext;
+  let scope: CompletionMetadataScope | undefined;
   try {
-    await Promise.all(target.references.map((reference) => ensureColumnsForTable(reference, reference)));
+    if (isOracleCompletionDatabase(props.databaseType) && target.references.some((reference) => !reference.schema)) {
+      const schema = await completionMetadata.resolveOracleCompletionSchema();
+      if (!isCurrent()) return;
+      scope = { database, schema };
+    }
+    await Promise.all(target.references.map((reference) => ensureColumnsForTable(reference, reference, scope)));
   } catch (error) {
+    if (!isCurrent()) return;
     console.warn("expandSelectStar: failed to load columns", error);
     toast(t("editor.contextMenu.expandSelectStarUnavailable"), 3000);
     return;
   }
 
-  if (view.value !== currentView || currentView.state.doc.toString() !== originalDocument || currentView.state.sliceDoc(target.from, target.to) !== "*") return;
+  if (!isCurrent() || currentView.state.sliceDoc(target.from, target.to) !== "*") return;
   const columnsByReference = new Map<string, SqlCompletionColumn[]>();
   for (const reference of target.references) {
-    const columns = cachedColumnsByTable.get(completionCacheKey(reference));
-    const expansionColumns = columns?.length ? columns : target.references.length === 1 ? resultColumnsForSelectStar(target, originalDocument) : [];
+    const key = completionCacheKey(reference, scope);
+    const columns = cachedColumnsByTable.get(key);
+    const expansionColumns = columns?.length ? columns : target.references.length === 1 ? resultColumnsForSelectStar(target, originalDocument.toString()) : [];
     if (expansionColumns.length === 0) {
       toast(t("editor.contextMenu.expandSelectStarUnavailable"), 3000);
       return;
     }
-    columnsByReference.set(completionCacheKey(reference), expansionColumns);
+    columnsByReference.set(key, expansionColumns);
   }
   const expansion = buildSelectStarExpansion(target.context, columnsByReference, props.dialect, target.qualifierSql, props.databaseType, {
     autoAliasTables: settingsStore.editorSettings.autoAliasTables,
@@ -2278,7 +2309,6 @@ const completion = useQueryEditorCompletion({
   metadata: completionMetadata,
   batchSelection,
   isEditorComposing,
-  debounceDelayMs: COMPLETION_DEBOUNCE_DELAY_MS,
   triggerDeferDelayMs: COMPLETION_TRIGGER_DEFER_DELAY_MS,
   maxCompletionTables: MAX_COMPLETION_TABLES,
   onDemandTableLimit: PRESTO_ON_DEMAND_TABLE_COMPLETION_LIMIT,
@@ -2590,7 +2620,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
               run: createQueryEditorEscapeHandler({
                 clearBatchSelection: clearBatchColumnSelectionSession,
                 cancelPendingAcceptance: () => {
-                  clearDeferredCompletionTrigger();
+                  completion.invalidateRequests();
                   clearPendingCompletionEnter();
                   clearPendingCompletionTab();
                 },
@@ -2634,6 +2664,10 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
             rememberFocusedQueryEditorView(update.view);
           }
           if (update.docChanged) {
+            const pasted = update.transactions.some((tr) => tr.isUserEvent("input.paste") || tr.isUserEvent(LARGE_PASTE_HISTORY_USER_EVENT));
+            if (pasted || (!update.state.doc.length && update.transactions.some((tr) => tr.isUserEvent("delete")))) {
+              documentState.cancelEditorViewportRestore();
+            }
             completion.invalidateRequests();
             updateLargeDocumentMode(update.view);
             searchPanelRef.value?.scheduleDocumentSearchUpdate();
@@ -2662,9 +2696,8 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
                 scheduleDeferredCompletionTrigger(update.view, recasedOnSpace ? " " : insertedText, removedText);
               }
             }
-            if (update.transactions.some((tr) => tr.isUserEvent("input.paste"))) {
-              resyncCaretAfterPaste(update.view);
-            }
+            if (pasted) clampViewportAfterPaste(update.view);
+            if (update.transactions.some((tr) => tr.isUserEvent("input.paste"))) resyncCaretAfterPaste(update.view);
           }
           if (update.selectionSet || update.docChanged) {
             syncEditorSelectionState(update.view);
@@ -2676,6 +2709,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
           // Clear activeCompletionOrigin when the completion session ends.
           if (initializedRuntime.codeMirrorCompletionStatus) {
             const status = initializedRuntime.codeMirrorCompletionStatus(update.state) ?? null;
+            completion.syncMetadataCompletion(status);
             if (status === null) {
               completion.activeOrigin = null;
               clearBatchColumnSelectionSession();
@@ -2712,7 +2746,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
             return insertDroppedTableReference(currentView, event);
           },
           blur(_event, currentView) {
-            clearDeferredCompletionTrigger();
+            completion.invalidateRequests();
             imeCompositionActive = false;
             imeCompositionRecovered = false;
             // Focus moving to the sidebar or toolbar is when the tab's selection is read (locate at cursor).
@@ -3055,7 +3089,7 @@ watch(
 
 prefetchCompletionTablesIfEnabled();
 
-watch([() => props.clientSessionId, () => props.completionContextVersion], () => {
+watch([() => props.clientSessionId, () => props.txnSessionId, () => props.autoCommit, () => props.completionContextVersion], () => {
   completion.invalidateRequests();
   refreshCompletionCache();
   setSemanticDiagnostics([]);
@@ -3259,7 +3293,7 @@ function applyEditorCompletionExtension() {
 }
 
 watch(
-  () => [settingsStore.editorSettings.snippets, settingsStore.editorSettings.sortCompletionColumnsAlphabetically, settingsStore.editorSettings.selectFirstCompletionOnOpen, settingsStore.editorSettings.completionAutoActivationDelayMs],
+  () => [settingsStore.editorSettings.snippets, settingsStore.editorSettings.sortCompletionColumnsAlphabetically, settingsStore.editorSettings.selectFirstCompletionOnOpen, settingsStore.editorSettings.compactSqlCompletionSources, settingsStore.editorSettings.completionAutoActivationDelayMs],
   () => {
     applyEditorCompletionExtension();
   },
@@ -3516,6 +3550,7 @@ defineExpose({
   shouldBlockExecutionShortcut,
   requestExecute,
   requestExecuteAll,
+  requestExecuteScript,
   requestExecuteInNewResultTab,
   requestPreviewChanges,
   captureExecutionSnapshot,
@@ -3568,6 +3603,16 @@ defineExpose({
       <EditorGotoLinePanel ref="gotoLinePanelRef" :view="view" @open="searchPanelRef?.closeSearch()" />
     </div>
     <SqlExecutionTargetPicker v-if="pickerVisible" :candidates="pickerCandidates" :active-index="pickerActiveIndex" :anchor="pickerAnchor" @update:active-index="onPickerActiveIndexChange" @confirm="onPickerConfirm" @cancel="closePicker" />
+    <DangerConfirmDialog
+      v-if="scriptConfirmationOpen"
+      v-model:open="scriptConfirmationOpen"
+      :title="t('toolbar.executeAllSql')"
+      :message="t('editor.confirmFullScriptExecution')"
+      :confirm-label="t('toolbar.executeAllSql')"
+      :close-on-confirm="false"
+      initial-focus="cancel"
+      @confirm="confirmExecuteScript"
+    />
     <DelimitedListDialog v-model:open="delimitedListOpen" :selected-text="delimitedListSelectedText" @confirm="applyDelimitedListResult" />
     <TableStructurePeekDialog
       v-for="panel in structurePeekPanels"

@@ -295,6 +295,8 @@ vi.mock("@/lib/backend/api", async (importOriginal) => {
       const names = aiAssistantMountApi.schemaNamesByDatabase?.(database) ?? aiAssistantMountApi.schemaNames;
       return Promise.resolve(names);
     },
+    listSchemaInfos: (connectionId: string, database: string) => (aiAssistantMountApi.listSchemasCalls.push({ connectionId, database }), Promise.resolve((aiAssistantMountApi.schemaNamesByDatabase?.(database) ?? aiAssistantMountApi.schemaNames).map((name) => ({ name, comment: null })))),
+    saveConnections: () => Promise.resolve(),
     listDatabases: () => Promise.resolve(aiAssistantMountApi.databaseNames.map((name) => ({ name }))),
     // `loadDatabaseOptions`/`loadSchemaOptions` call `ensureConnected`, which
     // probes health for an already-flagged connection; without this stub the

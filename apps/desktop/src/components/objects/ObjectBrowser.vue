@@ -238,7 +238,7 @@ import { foreignKeyChecksPreview, foreignKeyChecksTargetResults, isForeignKeyChe
 import ForeignKeyChecksSelect from "@/components/objects/ForeignKeyChecksSelect.vue";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { matchesTableNameFilter } from "@/lib/table/tableVGroup";
-import { filterSchemaNamesForConnection } from "@/lib/database/visibleDatabases";
+import { connectionUsesVisibleSchemaFilter } from "@/lib/database/visibleDatabases";
 import {
   buildObjectBrowserRows,
   buildMongoObjectBrowserRows,
@@ -260,6 +260,7 @@ import {
   type ObjectBrowserSortDirection,
   type ObjectBrowserSortKey,
 } from "@/lib/table/objectBrowserRows";
+import { objectBrowserRowTreeNodeType } from "@/lib/table/objectBrowserRows";
 import { isSourceOnlyObjectBrowserRow, resolveRowClickAction, shouldDeferSingleClick, singleClickRowAction, type ObjectBrowserRowAction } from "@/lib/table/objectBrowserRowAction";
 import { computeNearestVirtualScrollTop, resolveObjectBrowserArrowIndex } from "@/lib/table/objectBrowserArrowNavigation";
 import { objectBrowserTableSelectionAnchor, objectBrowserTableSelectionRange } from "@/lib/table/objectBrowserSelection";
@@ -281,6 +282,7 @@ import { loadObjectDdl, type ObjectDdlRequest } from "@/lib/metadata/objectDdlCa
 import { loadObjectMetadataFacet } from "@/lib/metadata/objectMetadataCache";
 import { invalidateObjectMetadataCache } from "@/lib/metadata/objectMetadataCache";
 import { invalidateObjectDdl, invalidateObjectDdlCache } from "@/lib/metadata/objectDdlCache";
+import { objectBrowserTypography } from "@/lib/table/objectBrowserTypography";
 import { invalidateObjectBrowserRowsCache } from "@/lib/table/objectBrowserRowsCache";
 import { completeOracleInvalidObjectCompile, type OracleInvalidObjectCompileScope } from "@/lib/database/oracleInvalidObjectCacheRefresh";
 import { oracleCompileUnsupportedReason, oracleInvalidObjectSourceKind } from "@/lib/database/oracleInvalidObjects";
@@ -977,6 +979,7 @@ const exportTracker = useExportTracker();
 const { addTask: addExportTask, updateTableExportTask } = exportTracker;
 
 const needsSchema = computed(() => isSchemaAware(props.connection.db_type) && !connectionUsesDatabaseObjectTreeMode(props.connection));
+const schemaFilterDatabase = computed(() => (connectionUsesVisibleSchemaFilter(props.connection) ? props.connection.database || "" : props.database === "_" ? "" : props.database));
 const canDropTargetCascade = computed(() => dropTarget.value?.type === "TABLE" && supportsDropTableCascade(effectiveDatabaseType.value));
 const canTruncateTargetCascade = computed(() => !!truncateTarget.value && supportsTruncateTableCascade(effectiveDatabaseType.value));
 const objectNameFilters = computed(() => {
@@ -1295,10 +1298,17 @@ watch(objectFilter, () => {
 });
 watch([() => props.initialEventName, () => props.initialEventOpenRequestId, rows, loadingObjects], openInitialEventIfNeeded, { flush: "post" });
 watch(
-  () => props.connection.show_system_schemas,
+  () =>
+    JSON.stringify([
+      needsSchema.value ? connectionStore.schemaChoiceRevision(props.connection.id, props.database) : 0,
+      props.connection.schema_visibility?.databases[schemaFilterDatabase.value],
+      props.connection.show_system_schemas,
+      props.connection.visible_schemas?.[schemaFilterDatabase.value],
+      ...(connectionUsesVisibleSchemaFilter(props.connection) ? [props.connection.visible_databases, props.connection.visible_database_patterns] : []),
+    ]),
   (value, oldValue) => {
     if (value === oldValue) return;
-    void reload();
+    void loadSchemas(schemaListLoadGuard.invalidate(), true).catch((error) => console.warn("[ObjectBrowser] schema choices refresh failed", error));
   },
 );
 
@@ -1316,6 +1326,13 @@ const objectBrowserColumns = computed<ObjectBrowserColumnKey[]>(() => {
   for (const definition of objectColumnDefinitions.value) if (isObjectColumnVisible(definition.key)) columns.push(definition.key);
   return columns;
 });
+const browserTypography = computed(() =>
+  objectBrowserTypography(settingsStore.editorSettings, {
+    listData: objectBrowserColumns.value.some((key) => key === "estimatedRows" || key === "totalBytes" || key === "autoIncrement" || key === "created_at" || key === "updated_at"),
+    listComments: objectBrowserColumns.value.includes("comment"),
+    cardData: rows.value.some((row) => (showObjectRowStats.value && (row.estimatedRows ?? 0) > 0) || (showObjectSizeStats.value && (row.totalBytes ?? 0) > 0)),
+  }),
+);
 function isLastVisibleObjectColumn(key: ObjectBrowserColumnKey) {
   const visibleColumns = objectBrowserColumns.value.filter((column) => column !== "select");
   return visibleColumns[visibleColumns.length - 1] === key;
@@ -1351,31 +1368,25 @@ const selectableRows = computed(() => nameFilteredRows.value);
 const OBJECT_GRID_MIN_CARD_WIDTH = 160; // former `minmax(160px, 1fr)` floor
 const OBJECT_GRID_GAP = 12; // 0.75rem, former grid gap (both axes)
 const OBJECT_COMPACT_GAP = 4;
-// Card height is dataset-stable: if any object has timestamps/comments, every card
-// reserves those slots (even when empty) so borders stay level across a row.
-// objectGridRowHeight adapts to the dataset instead of always using the worst case.
-//   Base: p-3 top+bottom(24) + icon h-11(44) + name(18) + type/bytes(18) + gap-1×2(8) = 112
-//   + optional timestamp row: text-[10px](15) + gap-1(4) = 19
-//   + optional comment row:   text-[10px](15) + gap-1(4) = 19
-// If the card gains a new metadata row, add a matching constant and include it below.
-const OBJECT_GRID_CARD_BASE_H = 112;
-const OBJECT_GRID_CARD_TIMESTAMP_H = 19;
-const OBJECT_GRID_CARD_COMMENT_H = 19;
-const OBJECT_GRID_CARD_SAFETY = 6; // buffer for sub-pixel font differences
-
+// Reserve each optional annotation slot across the dataset so neighboring
+// cards line up and every recycled row has the same measured height.
 const objectGridRowHeight = computed(() => {
-  if (isCompactView.value) return 28 + OBJECT_COMPACT_GAP;
-  let cardH = OBJECT_GRID_CARD_BASE_H;
-  if (hasCreatedAt.value || hasUpdatedAt.value) cardH += OBJECT_GRID_CARD_TIMESTAMP_H;
-  if (hasAnyComment.value) cardH += OBJECT_GRID_CARD_COMMENT_H;
-  return cardH + OBJECT_GRID_GAP + OBJECT_GRID_CARD_SAFETY;
+  const { cardHeight, compactHeight, timestampHeight, commentHeight } = browserTypography.value;
+  if (isCompactView.value) return compactHeight + OBJECT_COMPACT_GAP;
+  return cardHeight + (Number(hasCreatedAt.value) + Number(hasUpdatedAt.value)) * timestampHeight + (hasAnyComment.value ? commentHeight : 0) + OBJECT_GRID_GAP;
 });
 const gridContainerRef = ref<HTMLElement | null>(null);
 const gridColumns = ref(1);
 let gridResizeObserver: ResizeObserver | null = null;
 
+const gridMinCardWidth = computed(() => {
+  if (isCompactView.value) return compactCardWidth.value;
+  if (hasCreatedAt.value || hasUpdatedAt.value) return Math.max(OBJECT_GRID_MIN_CARD_WIDTH, browserTypography.value.timestampCardWidth);
+  return OBJECT_GRID_MIN_CARD_WIDTH;
+});
+
 function recomputeGridColumns(width: number) {
-  const minWidth = isCompactView.value ? compactCardWidth.value : OBJECT_GRID_MIN_CARD_WIDTH;
+  const minWidth = gridMinCardWidth.value;
   const gap = isCompactView.value ? OBJECT_COMPACT_GAP : OBJECT_GRID_GAP;
   gridColumns.value = Math.max(1, Math.floor((width + gap) / (minWidth + gap)));
 }
@@ -1403,7 +1414,7 @@ watch(
   },
   { flush: "post" },
 );
-watch([viewMode, compactCardWidth], () =>
+watch([viewMode, gridMinCardWidth], () =>
   nextTick(() => {
     const el = gridContainerRef.value;
     if (el) recomputeGridColumns(el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) - parseFloat(getComputedStyle(el).paddingRight));
@@ -2946,8 +2957,31 @@ async function openNewQuery(row: ObjectBrowserRow, forceNew = false) {
   );
 }
 
-function openProcedureExecution(row: ObjectBrowserRow) {
-  if (row.type !== "PROCEDURE") return;
+let routineOpen: object | undefined;
+async function openProcedureExecution(row: ObjectBrowserRow) {
+  const opening = {};
+  routineOpen = opening;
+  const connectionId = props.connection.id;
+  const database = props.database;
+  const schema = row.schema || selectedSchema.value;
+  const current = () => routineOpen === opening && props.connection.id === connectionId && props.database === database && (row.schema || selectedSchema.value) === schema;
+  if ((effectiveDatabaseType.value === "oracle" || effectiveDatabaseType.value === "oceanbase-oracle") && (props.connection.driver_profile ?? "").trim().toLowerCase() !== "oci" && ["PROCEDURE", "FUNCTION"].includes(row.type)) {
+    try {
+      const supported = await api.plRoutineSupports(connectionId, database);
+      if (!current()) return;
+      if (supported) {
+        queryStore.openRoutineExecution({ connectionId, database, schema, objectType: row.type, objectName: row.name });
+        return;
+      }
+    } catch (error) {
+      if (current()) toast(String(error));
+      return;
+    }
+  }
+  if (row.type !== "PROCEDURE") {
+    toast(t("routineExecution.signatureUnavailable"));
+    return;
+  }
   procedureExecutionTarget.value = row;
   showProcedureExecutionConfirm.value = true;
 }
@@ -5193,7 +5227,7 @@ function scrollObjectRowIntoView(itemIndex: number) {
   const nextScrollTop = computeNearestVirtualScrollTop({
     itemIndex,
     totalItems: filteredRows.value.length,
-    itemHeight: isListView.value ? 34 : objectGridRowHeight.value,
+    itemHeight: isListView.value ? browserTypography.value.listHeight : objectGridRowHeight.value,
     columns: isListView.value ? 1 : gridColumns.value,
     viewportHeight: el.clientHeight,
     currentScrollTop: el.scrollTop,
@@ -6022,27 +6056,26 @@ async function runBrowserTriggerAction(row: ObjectBrowserRow, action: "enable" |
   }
 }
 
-async function loadSchemas(epoch: number): Promise<boolean> {
+async function loadSchemas(epoch: number, preserveSelection = false): Promise<boolean> {
   if (!schemaListLoadGuard.isEpochCurrent(epoch)) return false;
   if (!needsSchema.value) {
     schemas.value = [];
-    selectedSchema.value = undefined;
+    if (!preserveSelection) selectedSchema.value = undefined;
     return true;
   }
   loadingSchemas.value = true;
   const connectionId = props.connection.id;
   const database = props.database;
   try {
-    const names = filterSchemaNamesForConnection(await schemaListLoadGuard.wait(epoch, api.listSchemas(connectionId, database), metadataLoadBudgetMs(props.connection.query_timeout_secs)), props.connection, database, {
-      showSystemSchemas: props.connection.show_system_schemas === true,
-    });
+    const request = connectionStore.readVisibleSchemaSelection(connectionId, database);
+    const { visibleNames: names } = await schemaListLoadGuard.wait(epoch, request, metadataLoadBudgetMs(props.connection.query_timeout_secs));
     if (!schemaListLoadGuard.isEpochCurrent(epoch)) return false;
     schemas.value = names;
     if (names.length === 0) {
-      selectedSchema.value = undefined;
+      if (!preserveSelection && props.schema === undefined) selectedSchema.value = undefined;
       return true;
     }
-    if (!selectedSchema.value || !names.includes(selectedSchema.value)) {
+    if (!preserveSelection && props.schema === undefined && (!selectedSchema.value || !names.includes(selectedSchema.value))) {
       selectedSchema.value = names.includes("public") ? "public" : names[0];
     }
     return true;
@@ -7091,20 +7124,25 @@ function getProcFuncMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
           },
         ]
       : []),
-    ...(item.type === "PROCEDURE" ? [{ label: t("contextMenu.executeProcedure"), action: () => openProcedureExecution(item), icon: Play }] : []),
-    ...(effectiveDatabaseType.value === "xugu" && buildXuguCompileSql({ objectType: item.type, schema: item.schema || selectedSchema.value, name: item.name }) ? [{ label: t("contextMenu.compileObject"), action: () => compileXuguObject(item), icon: Wrench }] : []),
+    ...(item.type === "PROCEDURE" || (["oracle", "oceanbase-oracle"].includes(effectiveDatabaseType.value) && (props.connection.driver_profile ?? "").trim().toLowerCase() !== "oci")
+      ? [{ sidebarActionId: "contextMenu.executeProcedure", label: t(item.type === "FUNCTION" ? "routineExecution.functionTitle" : "contextMenu.executeProcedure"), action: () => openProcedureExecution(item), icon: Play }]
+      : []),
+    ...(effectiveDatabaseType.value === "xugu" && buildXuguCompileSql({ objectType: item.type, schema: item.schema || selectedSchema.value, name: item.name })
+      ? [{ sidebarActionId: "contextMenu.compileObject", label: t("contextMenu.compileObject"), action: () => compileXuguObject(item), icon: Wrench }]
+      : []),
     { sidebarActionId: "contextMenu.editObject", label: t("contextMenu.editObject"), action: () => openSource(item), icon: PencilLine },
     { sidebarActionId: "contextMenu.viewSource", label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 },
-    ...(canRename(item) ? [{ label: t("contextMenu.renameObject"), action: () => requestRename(item), icon: Pencil }] : []),
+    ...(canRename(item) ? [{ sidebarActionId: "contextMenu.renameObject", label: t("contextMenu.renameObject"), action: () => requestRename(item), icon: Pencil }] : []),
     { label: "", separator: true },
     {
+      sidebarActionId: item.type === "PROCEDURE" ? "contextMenu.dropProcedure" : "contextMenu.dropFunction",
       label: item.type === "PROCEDURE" ? t("contextMenu.dropProcedure") : t("contextMenu.dropFunction"),
       action: () => requestDrop(item),
       icon: Trash2,
       variant: "destructive" as const,
     },
     { label: "", separator: true },
-    { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+    { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
   ];
 }
 
@@ -7117,37 +7155,37 @@ function getTriggerMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
     { sidebarActionId: "contextMenu.editObject", label: t("contextMenu.editObject"), action: () => openSource(item), icon: PencilLine },
     { sidebarActionId: "contextMenu.viewSource", label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 },
     { label: "", separator: true },
-    ...(enabled !== true ? [{ label: t("contextMenu.enableTrigger"), action: () => runBrowserTriggerAction(item, "enable"), icon: Play, disabled: browserTriggerBusy.value }] : []),
-    ...(enabled !== false ? [{ label: t("contextMenu.disableTrigger"), action: () => runBrowserTriggerAction(item, "disable"), icon: CircleX, disabled: browserTriggerBusy.value }] : []),
-    ...(!oracleCompileUnsupportedReason(databaseType, "TRIGGER", { triggerProfile: metadata }) ? [{ label: t("contextMenu.compileObject"), action: () => runBrowserTriggerAction(item, "compile"), icon: Wrench, disabled: browserTriggerBusy.value }] : []),
+    ...(enabled !== true ? [{ sidebarActionId: "contextMenu.enableTrigger", label: t("contextMenu.enableTrigger"), action: () => runBrowserTriggerAction(item, "enable"), icon: Play, disabled: browserTriggerBusy.value }] : []),
+    ...(enabled !== false ? [{ sidebarActionId: "contextMenu.disableTrigger", label: t("contextMenu.disableTrigger"), action: () => runBrowserTriggerAction(item, "disable"), icon: CircleX, disabled: browserTriggerBusy.value }] : []),
+    ...(!oracleCompileUnsupportedReason(databaseType, "TRIGGER", { triggerProfile: metadata }) ? [{ sidebarActionId: "contextMenu.compileObject", label: t("contextMenu.compileObject"), action: () => runBrowserTriggerAction(item, "compile"), icon: Wrench, disabled: browserTriggerBusy.value }] : []),
     { label: "", separator: true },
-    { label: t("contextMenu.dropTrigger"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" as const, disabled: browserTriggerBusy.value },
+    { sidebarActionId: "contextMenu.dropTrigger", label: t("contextMenu.dropTrigger"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" as const, disabled: browserTriggerBusy.value },
     { label: "", separator: true },
-    { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+    { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
   ];
 }
 
 function getEventMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   return [
-    { label: t("contextMenu.editObject"), action: () => openEventEditor(item), icon: PencilLine },
-    { label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 },
+    { sidebarActionId: "contextMenu.editObject", label: t("contextMenu.editObject"), action: () => openEventEditor(item), icon: PencilLine },
+    { sidebarActionId: "contextMenu.viewSource", label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 },
     { label: "", separator: true },
-    { label: t("contextMenu.dropObject"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" as const },
+    { sidebarActionId: "contextMenu.dropObject", label: t("contextMenu.dropObject"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" as const },
     { label: "", separator: true },
-    { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+    { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
   ];
 }
 
 function getPackageMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   const sequenceTarget = postgresSequenceTargetForRow(item);
   return [
-    ...(props.connection.db_type === "postgres" && item.type === "SEQUENCE" ? [{ label: t("postgresSequence.title"), action: () => openPostgresSequence(sequenceTarget), icon: PencilLine, disabled: !sequenceTarget }] : []),
+    ...(props.connection.db_type === "postgres" && item.type === "SEQUENCE" ? [{ sidebarActionId: "postgresSequence.title", label: t("postgresSequence.title"), action: () => openPostgresSequence(sequenceTarget), icon: PencilLine, disabled: !sequenceTarget }] : []),
     ...((effectiveDatabaseType.value === "oracle" || effectiveDatabaseType.value === "oceanbase-oracle") && (item.type === "PACKAGE" || item.type === "PACKAGE_BODY") ? [{ label: t("objects.packageSaveAsTitle"), action: () => requestPackageSaveAs(item), icon: CopyPlus }] : []),
     ...(effectiveDatabaseType.value === "xugu" && buildXuguCompileSql({ objectType: item.type, schema: item.schema || selectedSchema.value, name: item.name }) ? [{ label: t("contextMenu.compileObject"), action: () => compileXuguObject(item), icon: Wrench }] : []),
     { sidebarActionId: "contextMenu.editObject", label: t("contextMenu.editObject"), action: () => openSource(item), icon: PencilLine },
     { sidebarActionId: "contextMenu.viewSource", label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 },
     { label: "", separator: true },
-    { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+    { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
   ];
 }
 
@@ -7157,23 +7195,23 @@ function getTypeMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   // Oracle-family types expose source alongside read-only TYPE details; Xugu
   // keeps its source entry for TYPE/TYPE_BODY rows.
   if (supportsTypeObjectSource(effectiveDatabaseType.value)) {
-    items.push({ label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 });
+    items.push({ sidebarActionId: "contextMenu.viewSource", label: t("contextMenu.viewSource"), action: () => openSource(item), icon: Code2 });
   }
   if (supportsOracleFamilyTypeManagement(effectiveDatabaseType.value)) {
-    items.push({ label: t("contextMenu.editObject"), action: () => openSourceTab(item), icon: PencilLine });
-    items.push({ label: t("contextMenu.dropObject"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" });
+    items.push({ sidebarActionId: "contextMenu.editObject", label: t("contextMenu.editObject"), action: () => openSourceTab(item), icon: PencilLine });
+    items.push({ sidebarActionId: "contextMenu.dropObject", label: t("contextMenu.dropObject"), action: () => requestDrop(item), icon: Trash2, variant: "destructive" });
   }
   if (capabilities.details && item.type === "TYPE") {
-    items.push({ label: t("contextMenu.viewDetails"), action: () => void openTypeInfo(item), icon: Info });
+    items.push({ sidebarActionId: "contextMenu.viewDetails", label: t("contextMenu.viewDetails"), action: () => void openTypeInfo(item), icon: Info });
     if (capabilities.ddl) {
-      items.push({ label: t("contextMenu.viewDdl"), action: () => openTypeDdl(item), icon: FileCode });
+      items.push({ sidebarActionId: "contextMenu.viewDdl", label: t("contextMenu.viewDdl"), action: () => openTypeDdl(item), icon: FileCode });
     }
   }
   // Only separate when an action precedes copy-name.
   if (items.length > 0) {
     items.push({ label: "", separator: true });
   }
-  items.push({ label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy });
+  items.push({ sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy });
   return items;
 }
 
@@ -7183,15 +7221,16 @@ function getObjectBrowserActionMenuItems(item: ObjectBrowserRow): ContextMenuIte
     const writable = supportsSchemaIndexes.value && schemaIndexIsSameOwner(target) && !connectionIsEffectivelyReadOnly(props.connection);
     const multiple = selectedTableCount.value > 1 && selectedTableIds.value.has(item.id);
     return [
-      ...(target ? [{ label: t("contextMenu.viewDetails"), action: () => void openTableInfo(item, "indexes"), icon: Info }] : [{ label: t("schemaIndex.parentUnavailable"), disabled: true }]),
+      ...(target ? [{ sidebarActionId: "contextMenu.viewDetails", label: t("contextMenu.viewDetails"), action: () => void openTableInfo(item, "indexes"), icon: Info }] : [{ sidebarActionId: "schemaIndex.parentUnavailable", label: t("schemaIndex.parentUnavailable"), disabled: true }]),
       ...(writable
         ? [
-            { label: t("contextMenu.editStructure"), action: () => openSchemaIndexEditor(item), icon: PencilRuler },
-            { label: t(multiple ? "schemaIndex.editIndividually" : "contextMenu.dropIndex"), action: () => (multiple ? toast(t("schemaIndex.editIndividually"), 4000) : openSchemaIndexEditor(item, "delete")), icon: Trash2, variant: "destructive" as const },
+            { sidebarActionId: "contextMenu.editStructure", label: t("contextMenu.editStructure"), action: () => openSchemaIndexEditor(item), icon: PencilRuler },
+            { sidebarActionId: "contextMenu.dropIndex", label: t(multiple ? "schemaIndex.editIndividually" : "contextMenu.dropIndex"), action: () => (multiple ? toast(t("schemaIndex.editIndividually"), 4000) : openSchemaIndexEditor(item, "delete")), icon: Trash2, variant: "destructive" as const },
           ]
         : []),
-      { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+      { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
       {
+        sidebarActionId: "grid.refresh",
         label: t("grid.refresh"),
         action: () => {
           refresh();
@@ -7202,9 +7241,9 @@ function getObjectBrowserActionMenuItems(item: ObjectBrowserRow): ContextMenuIte
   }
   if (isMongodb.value) {
     return [
-      { label: t("contextMenu.viewData"), action: () => openViewData(item), icon: Table2 },
+      { sidebarActionId: "contextMenu.viewData", label: t("contextMenu.viewData"), action: () => openViewData(item), icon: Table2 },
       { label: "", separator: true },
-      { label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
+      { sidebarActionId: "contextMenu.copyName", label: t("contextMenu.copyName"), action: () => copyName(item), icon: Copy },
     ];
   }
   if (item.type === "TABLE") return getTableMenuItems(item);
@@ -7243,7 +7282,8 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       }),
     );
   }
-  return item.type === "TABLE" || item.type === "VIEW" || item.type === "MATERIALIZED_VIEW" ? presentMenu(items, item.type === "TABLE" ? "table" : "view") : items;
+  const targetType = objectBrowserRowTreeNodeType(item.type);
+  return presentMenu(items, targetType === "table" && item.type !== "TABLE" ? "object-browser" : targetType);
 }
 </script>
 
@@ -7298,8 +7338,8 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       }
     "
   />
-  <div ref="rootRef" data-object-browser-root class="flex h-full min-h-0 min-w-0 flex-col bg-background outline-none" tabindex="0" @focusin="onObjectTableFocus" @keydown="onObjectBrowserKeydown">
-    <SidebarMenuPreferencesDialog v-if="sidebarMenuPreferences" v-model:open="sidebarMenuPreferencesOpen" :scope="sidebarMenuPreferences.scope" :items="sidebarMenuPreferences.items" />
+  <div ref="rootRef" data-object-browser-root :style="browserTypography.style" class="flex h-full min-h-0 min-w-0 flex-col bg-background outline-none" tabindex="0" @focusin="onObjectTableFocus" @keydown="onObjectBrowserKeydown">
+    <SidebarMenuPreferencesDialog v-if="sidebarMenuPreferences" v-model:open="sidebarMenuPreferencesOpen" v-bind="sidebarMenuPreferences" />
     <div v-if="!isEventEditor" ref="toolbarRef" data-toolbar-row class="flex h-10 shrink-0 items-center gap-2 overflow-hidden border-b px-3">
       <Button v-if="effectiveDatabaseType === 'firebird'" variant="outline" size="sm" @click="firebirdManagerOpen = true">{{ t("tree.firebirdObjectManager") }}</Button>
       <Button v-if="canCreateSchemaIndex" data-create-schema-index variant="outline" size="sm" class="h-7 shrink-0 gap-1 px-2 text-xs" @click="createSchemaIndex"> <CopyPlus class="h-3.5 w-3.5" />{{ t("structureEditor.addIndex") }} </Button>
@@ -7808,7 +7848,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             class="object-browser-scroller dbx-workspace-scrollbar min-h-0 flex-1"
             :style="{ '--dbx-object-grid-min-width': `${objectGridMinWidth}px` }"
             :items="filteredRows"
-            :item-size="34"
+            :item-size="browserTypography.listHeight"
             :buffer="600"
             :skip-hover="true"
             key-field="id"
@@ -7818,7 +7858,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <template #default="{ item, active }">
               <CustomContextMenu :items="() => getObjectBrowserMenuItems(item)" v-slot="{ onContextMenu, isOpen }">
                 <div
-                  class="grid h-[34px] cursor-default items-center gap-3 border-b px-3"
+                  class="dbx-object-list-row grid cursor-default items-center gap-3 border-b px-3"
                   :class="{
                     'bg-accent text-accent-foreground': isOpen || sourceRow?.id === item.id || sidePanelRow?.id === item.id || selectedRowId === item.id || selectedTableIds.has(item.id),
                     'hover:bg-accent/40': !isOpen && sourceRow?.id !== item.id && sidePanelRow?.id !== item.id && selectedRowId !== item.id && !selectedTableIds.has(item.id),
@@ -7850,14 +7890,14 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                         <component :is="iconFor(item)" class="h-3.5 w-3.5 shrink-0" :class="iconClass(item.type)" />
                         <CircleX v-if="item.valid === false" data-invalid-object-indicator="true" class="pointer-events-none absolute -right-1 -bottom-1 h-2.5 w-2.5 rounded-full bg-background text-destructive stroke-[3]" aria-hidden="true" />
                       </span>
-                      <ObjectNameLabel :row="item" v-bind="objectTableFocusAttrs(item, active)" class="truncate text-[13px] font-medium text-foreground focus-visible:outline focus-visible:outline-primary" />
-                      <span v-if="item.partitionCount" class="shrink-0 rounded border bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+                      <ObjectNameLabel :row="item" v-bind="objectTableFocusAttrs(item, active)" class="dbx-object-list-name truncate font-medium text-foreground focus-visible:outline focus-visible:outline-primary" />
+                      <span v-if="item.partitionCount" class="shrink-0 rounded border bg-muted/40 px-1.5 py-0.5 text-px-10 font-medium leading-none text-muted-foreground">
                         {{ t("objects.partitions", { count: item.partitionCount }) }}
                       </span>
                     </div>
                     <div v-if="columnKey === 'type'" class="flex min-w-0 items-center gap-1.5 truncate text-xs text-muted-foreground">
                       <span class="truncate">{{ typeLabel(item) }}</span>
-                      <span v-if="item.valid != null" class="shrink-0 rounded border px-1 py-px text-[10px] font-medium" :class="item.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
+                      <span v-if="item.valid != null" class="shrink-0 rounded border px-1 py-px text-px-10 font-medium" :class="item.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
                         {{ t(item.valid ? "objects.validStatus" : "objects.invalidStatus") }}
                       </span>
                     </div>
@@ -7961,22 +8001,22 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                         {{ item.collation || "" }}
                       </div>
                     </div>
-                    <div v-if="columnKey === 'estimatedRows'" class="truncate text-xs tabular-nums text-muted-foreground" :title="item.estimatedRows == null ? '' : formatObjectBrowserCount(item.estimatedRows)">
+                    <div v-if="columnKey === 'estimatedRows'" class="dbx-object-timestamp truncate tabular-nums text-muted-foreground" :title="item.estimatedRows == null ? '' : formatObjectBrowserCount(item.estimatedRows)">
                       {{ formatObjectBrowserCount(item.estimatedRows) }}
                     </div>
-                    <div v-if="columnKey === 'totalBytes'" class="truncate text-xs tabular-nums text-muted-foreground" :title="item.totalBytes == null ? '' : formatObjectBrowserBytes(item.totalBytes)">
+                    <div v-if="columnKey === 'totalBytes'" class="dbx-object-timestamp truncate tabular-nums text-muted-foreground" :title="item.totalBytes == null ? '' : formatObjectBrowserBytes(item.totalBytes)">
                       {{ formatObjectBrowserBytes(item.totalBytes) }}
                     </div>
-                    <div v-if="columnKey === 'autoIncrement'" class="truncate text-xs tabular-nums text-muted-foreground" :title="formatObjectBrowserAutoIncrement(item.autoIncrement)">
+                    <div v-if="columnKey === 'autoIncrement'" class="dbx-object-timestamp truncate tabular-nums text-muted-foreground" :title="formatObjectBrowserAutoIncrement(item.autoIncrement)">
                       {{ formatObjectBrowserAutoIncrement(item.autoIncrement) }}
                     </div>
-                    <div v-if="columnKey === 'created_at'" class="truncate text-xs tabular-nums text-muted-foreground" :title="formatObjectBrowserTimestamp(item.created_at)">
+                    <div v-if="columnKey === 'created_at'" class="dbx-object-timestamp truncate tabular-nums text-muted-foreground" :title="formatObjectBrowserTimestamp(item.created_at)">
                       {{ formatObjectBrowserTimestamp(item.created_at) }}
                     </div>
-                    <div v-if="columnKey === 'updated_at'" class="truncate text-xs tabular-nums text-muted-foreground" :title="formatObjectBrowserTimestamp(item.updated_at)">
+                    <div v-if="columnKey === 'updated_at'" class="dbx-object-timestamp truncate tabular-nums text-muted-foreground" :title="formatObjectBrowserTimestamp(item.updated_at)">
                       {{ formatObjectBrowserTimestamp(item.updated_at) }}
                     </div>
-                    <div v-if="columnKey === 'comment'" class="truncate text-xs text-muted-foreground" :title="item.comment || ''">
+                    <div v-if="columnKey === 'comment'" class="dbx-object-comment truncate text-muted-foreground" :title="item.comment || ''">
                       {{ item.comment || "" }}
                     </div>
                   </template>
@@ -7992,7 +8032,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                 <CustomContextMenu v-for="item in row.cards" :key="item.id" :items="() => getObjectBrowserMenuItems(item)" v-slot="{ onContextMenu, isOpen }">
                   <div
                     v-if="isGridView"
-                    class="relative flex h-full min-h-0 cursor-default flex-col items-center gap-1 rounded-lg border p-3 text-center transition-all"
+                    class="relative flex h-full min-h-0 min-w-0 cursor-default flex-col items-center gap-[4px] rounded-lg border p-[12px] text-center transition-all"
                     :class="{
                       'border-primary bg-accent shadow-sm': isOpen || sourceRow?.id === item.id || sidePanelRow?.id === item.id || selectedRowId === item.id || selectedTableIds.has(item.id),
                       'bg-card hover:border-primary/40 hover:bg-accent/40 hover:shadow-sm': !isOpen && sourceRow?.id !== item.id && sidePanelRow?.id !== item.id && selectedRowId !== item.id && !selectedTableIds.has(item.id),
@@ -8005,41 +8045,38 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                       <CheckSquare v-if="selectedTableIds.has(item.id)" class="h-3.5 w-3.5 text-primary" />
                       <Square v-else class="h-3.5 w-3.5" />
                     </button>
-                    <div class="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full shadow-sm" :class="[iconBgClass(item.type), { 'overflow-visible': item.valid === false }]">
+                    <div class="relative flex h-[44px] w-11 shrink-0 items-center justify-center rounded-full shadow-sm" :class="[iconBgClass(item.type), { 'overflow-visible': item.valid === false }]">
                       <component :is="iconFor(item)" class="h-6 w-6" :class="iconClass(item.type)" />
                       <CircleX v-if="item.valid === false" data-invalid-object-indicator="true" class="pointer-events-none absolute -right-0.5 -bottom-0.5 h-4 w-4 rounded-full bg-background text-destructive stroke-[3]" aria-hidden="true" />
                     </div>
-                    <ObjectNameLabel :row="item" v-bind="objectTableFocusAttrs(item, active)" class="w-full truncate text-sm font-medium leading-tight text-foreground focus-visible:outline focus-visible:outline-primary" />
-                    <div class="flex items-center gap-1.5">
-                      <span class="text-xs text-muted-foreground">{{ typeLabel(item) }}</span>
-                      <span v-if="item.valid != null" class="rounded border px-1 py-px text-[10px] font-medium" :class="item.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
+                    <ObjectNameLabel :row="item" v-bind="objectTableFocusAttrs(item, active)" class="dbx-object-card-name w-full shrink-0 truncate font-medium text-foreground focus-visible:outline focus-visible:outline-primary" />
+                    <div class="dbx-object-card-detail flex w-full shrink-0 items-center justify-center gap-1.5 overflow-hidden">
+                      <span class="min-w-0 truncate text-muted-foreground" :title="typeLabel(item)">{{ typeLabel(item) }}</span>
+                      <span v-if="item.valid != null" class="rounded border px-1 py-px text-px-10 font-medium" :class="item.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
                         {{ t(item.valid ? "objects.validStatus" : "objects.invalidStatus") }}
                       </span>
                       <span
                         v-if="showObjectRowStats && item.estimatedRows != null && item.estimatedRows > 0"
-                        class="object-browser-stat-badge object-browser-stat-badge-rows rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-primary"
+                        class="dbx-object-timestamp object-browser-stat-badge object-browser-stat-badge-rows rounded-full bg-primary/10 px-1.5 py-0.5 font-medium tabular-nums text-primary"
                         :title="isTiDb ? t('objects.statisticsHint') : undefined"
                       >
                         {{ formatObjectBrowserCount(item.estimatedRows) }}
                       </span>
-                      <span v-if="showObjectSizeStats && item.totalBytes != null && item.totalBytes > 0" class="object-browser-stat-badge object-browser-stat-badge-bytes rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">{{
+                      <span v-if="showObjectSizeStats && item.totalBytes != null && item.totalBytes > 0" class="dbx-object-timestamp object-browser-stat-badge object-browser-stat-badge-bytes rounded-full bg-muted px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground">{{
                         formatObjectBrowserBytes(item.totalBytes)
                       }}</span>
                     </div>
                     <!-- Always reserve timestamp/comment slots when the dataset has them so every card shares one height. -->
-                    <div v-if="hasCreatedAt || hasUpdatedAt" class="flex min-h-[15px] items-center gap-1 text-[10px] leading-[15px] text-muted-foreground/70">
-                      <span v-if="item.created_at?.trim()">{{ formatObjectBrowserTimestamp(item.created_at) }}</span>
-                      <span v-if="item.created_at?.trim() && item.updated_at?.trim()">·</span>
-                      <span v-if="item.updated_at?.trim()">{{ formatObjectBrowserTimestamp(item.updated_at) }}</span>
-                    </div>
-                    <div v-if="hasAnyComment" class="w-full truncate text-[10px] leading-[15px] text-muted-foreground/60" :title="item.comment?.trim() || undefined">
+                    <div v-if="hasCreatedAt" class="dbx-object-timestamp w-full shrink-0 truncate text-muted-foreground" :title="formatObjectBrowserTimestamp(item.created_at)">{{ formatObjectBrowserTimestamp(item.created_at) || "\u00A0" }}</div>
+                    <div v-if="hasUpdatedAt" class="dbx-object-timestamp w-full shrink-0 truncate text-muted-foreground" :title="formatObjectBrowserTimestamp(item.updated_at)">{{ formatObjectBrowserTimestamp(item.updated_at) || "\u00A0" }}</div>
+                    <div v-if="hasAnyComment" class="dbx-object-comment w-full shrink-0 truncate text-muted-foreground" :title="item.comment?.trim() || undefined">
                       {{ item.comment?.trim() || "\u00A0" }}
                     </div>
                   </div>
                   <div
                     v-else
                     data-object-compact-card
-                    class="flex h-full min-w-0 cursor-default items-center gap-1 rounded border px-1.5 text-[11px] text-foreground transition-colors"
+                    class="dbx-object-compact-name flex h-full min-w-0 cursor-default items-center gap-1 rounded border px-1.5 text-foreground transition-colors"
                     :class="{
                       'border-primary bg-accent shadow-sm': isOpen || sourceRow?.id === item.id || sidePanelRow?.id === item.id || selectedRowId === item.id || selectedTableIds.has(item.id),
                       'bg-card hover:border-primary/40 hover:bg-accent/40': !isOpen && sourceRow?.id !== item.id && sidePanelRow?.id !== item.id && selectedRowId !== item.id && !selectedTableIds.has(item.id),
@@ -8129,7 +8166,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <button
               v-for="tab in tableInfoTabs"
               :key="tab.id"
-              class="h-9 min-w-0 px-1.5 text-[11px] border-b-2 transition-colors"
+              class="h-9 min-w-0 px-1.5 text-px-11 border-b-2 transition-colors"
               :class="tableInfoTab === tab.id ? 'border-primary bg-gray-300/80 text-foreground dark:bg-gray-700/80' : 'border-transparent text-muted-foreground hover:bg-gray-200 hover:text-foreground dark:hover:bg-gray-800/50'"
               :title="tab.label"
               @click="selectTableInfoTab(tab.id)"
@@ -8150,7 +8187,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
               <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': activeTableInfoLoading }" />
             </Button>
             <template v-if="tableInfoTab === 'ddl'">
-              <span aria-live="polite" class="w-9 shrink-0 text-center text-[11px] tabular-nums text-muted-foreground">
+              <span aria-live="polite" class="w-9 shrink-0 text-center text-px-11 tabular-nums text-muted-foreground">
                 {{ tableInfoSearchQuery ? (tableInfoDdlMatchCount > 0 ? `${tableInfoDdlMatchIndex + 1}/${tableInfoDdlMatchCount}` : "0") : "" }}
               </span>
               <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0" :title="t('editor.search.prevMatch')" :aria-label="t('editor.search.prevMatch')" :disabled="tableInfoDdlMatchCount === 0" @click="navigateTableInfoDdlSearch(-1)">
@@ -8178,7 +8215,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <div v-else class="divide-y">
               <div v-for="row in tableOverviewRows" :key="row.label" class="flex items-baseline gap-3 px-3 py-2 text-xs">
                 <span class="w-24 shrink-0 text-muted-foreground">{{ row.label }}</span>
-                <span class="min-w-0 flex-1 select-text break-words font-mono text-[11px]" :title="row.value">{{ row.value }}</span>
+                <span class="min-w-0 flex-1 select-text break-words font-mono text-px-11" :title="row.value">{{ row.value }}</span>
               </div>
             </div>
           </div>
@@ -8195,22 +8232,22 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                   <th class="text-left text-nowrap font-medium px-3 py-2 w-8">#</th>
                   <th class="text-left text-nowrap font-medium px-3 py-2" :aria-sort="tableColumnSortDirection('name') === 'asc' ? 'ascending' : tableColumnSortDirection('name') === 'desc' ? 'descending' : 'none'">
                     <button type="button" class="inline-flex items-center gap-1 cursor-pointer select-none" @click.stop="toggleTableColumnSort('name')">
-                      {{ t("grid.columnName") }} <span class="text-[10px]">{{ tableColumnSortIndicator("name") }}</span>
+                      {{ t("grid.columnName") }} <span class="text-px-10">{{ tableColumnSortIndicator("name") }}</span>
                     </button>
                   </th>
                   <th class="text-left text-nowrap font-medium px-3 py-2" :aria-sort="tableColumnSortDirection('dataType') === 'asc' ? 'ascending' : tableColumnSortDirection('dataType') === 'desc' ? 'descending' : 'none'">
                     <button type="button" class="inline-flex items-center gap-1 cursor-pointer select-none" @click.stop="toggleTableColumnSort('dataType')">
-                      {{ t("grid.columnType") }} <span class="text-[10px]">{{ tableColumnSortIndicator("dataType") }}</span>
+                      {{ t("grid.columnType") }} <span class="text-px-10">{{ tableColumnSortIndicator("dataType") }}</span>
                     </button>
                   </th>
                   <th class="text-left text-nowrap font-medium px-3 py-2" :aria-sort="tableColumnSortDirection('nullable') === 'asc' ? 'ascending' : tableColumnSortDirection('nullable') === 'desc' ? 'descending' : 'none'">
                     <button type="button" class="inline-flex items-center gap-1 cursor-pointer select-none" @click.stop="toggleTableColumnSort('nullable')">
-                      {{ t("grid.tableInfoNullable") }} <span class="text-[10px]">{{ tableColumnSortIndicator("nullable") }}</span>
+                      {{ t("grid.tableInfoNullable") }} <span class="text-px-10">{{ tableColumnSortIndicator("nullable") }}</span>
                     </button>
                   </th>
                   <th class="text-left text-nowrap font-medium px-3 py-2" :aria-sort="tableColumnSortDirection('defaultValue') === 'asc' ? 'ascending' : tableColumnSortDirection('defaultValue') === 'desc' ? 'descending' : 'none'">
                     <button type="button" class="inline-flex items-center gap-1 cursor-pointer select-none" @click.stop="toggleTableColumnSort('defaultValue')">
-                      {{ t("structureEditor.defaultValue") }} <span class="text-[10px]">{{ tableColumnSortIndicator("defaultValue") }}</span>
+                      {{ t("structureEditor.defaultValue") }} <span class="text-px-10">{{ tableColumnSortIndicator("defaultValue") }}</span>
                     </button>
                   </th>
                 </tr>
@@ -8232,13 +8269,13 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                         <KeyRound v-if="column.is_primary_key" class="h-3 w-3 text-amber-500" />
                         {{ column.name }}
                       </span>
-                      <div v-if="column.comment" class="mt-0.5 text-[11px] text-muted-foreground truncate">
+                      <div v-if="column.comment" class="mt-0.5 text-px-11 text-muted-foreground truncate">
                         {{ column.comment }}
                       </div>
                     </td>
-                    <td class="px-3 py-2 font-mono text-[11px] text-muted-foreground">{{ tableInfoColumnType(column.data_type) }}</td>
+                    <td class="px-3 py-2 font-mono text-px-11 text-muted-foreground">{{ tableInfoColumnType(column.data_type) }}</td>
                     <td class="px-3 py-2">{{ column.is_nullable ? "YES" : "NO" }}</td>
-                    <td data-table-info-column-default class="max-w-56 px-3 py-2 font-mono text-[11px]" :class="{ 'text-muted-foreground/70': column.column_default == null }" :title="column.column_default ?? undefined">
+                    <td data-table-info-column-default class="max-w-56 px-3 py-2 font-mono text-px-11" :class="{ 'text-muted-foreground/70': column.column_default == null }" :title="column.column_default ?? undefined">
                       <span class="block max-w-56 truncate">{{ tableColumnDefaultDisplayValue(column.column_default) }}</span>
                     </td>
                   </tr>
@@ -8274,7 +8311,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                       <span v-if="index.is_unique" class="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-600">UNIQUE</span>
                       <span v-if="index.index_type" class="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">{{ index.index_type }}</span>
                     </div>
-                    <div class="mt-2 font-mono text-[11px] text-muted-foreground break-all">
+                    <div class="mt-2 font-mono text-px-11 text-muted-foreground break-all">
                       {{ index.columns.map((column, columnIndex) => column + (index.key_directions?.[columnIndex]?.toUpperCase() === "DESC" ? " DESC" : "")).join(", ") }}
                     </div>
                   </div>
@@ -8295,7 +8332,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <div v-else class="divide-y">
               <div v-for="fk in filteredTableForeignKeys" :key="`${fk.name}:${fk.column}`" class="p-3 text-xs">
                 <div class="font-medium truncate">{{ fk.name }}</div>
-                <div class="mt-1 font-mono text-[11px] text-muted-foreground break-all">{{ fk.column }} -> {{ fk.ref_table }}.{{ fk.ref_column }}</div>
+                <div class="mt-1 font-mono text-px-11 text-muted-foreground break-all">{{ fk.column }} -> {{ fk.ref_table }}.{{ fk.ref_column }}</div>
               </div>
             </div>
           </div>
@@ -8316,13 +8353,13 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
               <div v-for="constraint in filteredTableConstraints" :key="constraint.name" class="p-3 text-xs" :class="constraint.enabled === false ? 'opacity-60' : ''">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-medium truncate">{{ constraint.name }}</span>
-                  <span class="rounded border px-1 py-px text-[10px] text-muted-foreground">{{ constraint.constraint_type }}</span>
-                  <span class="rounded border px-1 py-px text-[10px] text-muted-foreground">{{ t(constraint.enabled === true ? "grid.tableInfoConstraintEnabled" : constraint.enabled === false ? "grid.tableInfoConstraintDisabled" : "grid.tableInfoConstraintEnabledUnknown") }}</span>
-                  <span class="rounded border px-1 py-px text-[10px] text-muted-foreground">{{ t(constraint.valid === true ? "grid.tableInfoConstraintValidated" : constraint.valid === false ? "grid.tableInfoConstraintNotValidated" : "grid.tableInfoConstraintValidationUnknown") }}</span>
+                  <span class="rounded border px-1 py-px text-px-10 text-muted-foreground">{{ constraint.constraint_type }}</span>
+                  <span class="rounded border px-1 py-px text-px-10 text-muted-foreground">{{ t(constraint.enabled === true ? "grid.tableInfoConstraintEnabled" : constraint.enabled === false ? "grid.tableInfoConstraintDisabled" : "grid.tableInfoConstraintEnabledUnknown") }}</span>
+                  <span class="rounded border px-1 py-px text-px-10 text-muted-foreground">{{ t(constraint.valid === true ? "grid.tableInfoConstraintValidated" : constraint.valid === false ? "grid.tableInfoConstraintNotValidated" : "grid.tableInfoConstraintValidationUnknown") }}</span>
                 </div>
-                <div v-if="constraint.columns.length" class="mt-1 font-mono text-[11px] text-muted-foreground break-all">{{ constraint.columns.join(", ") }}</div>
-                <div v-if="constraint.ref_table" class="mt-1 font-mono text-[11px] text-muted-foreground break-all">-> {{ constraint.ref_schema ? `${constraint.ref_schema}.` : "" }}{{ constraint.ref_table }}{{ constraint.ref_columns.length ? `(${constraint.ref_columns.join(", ")})` : "" }}</div>
-                <div v-if="constraint.definition" class="mt-1 font-mono text-[11px] text-muted-foreground break-all whitespace-pre-wrap">{{ constraint.definition }}</div>
+                <div v-if="constraint.columns.length" class="mt-1 font-mono text-px-11 text-muted-foreground break-all">{{ constraint.columns.join(", ") }}</div>
+                <div v-if="constraint.ref_table" class="mt-1 font-mono text-px-11 text-muted-foreground break-all">-> {{ constraint.ref_schema ? `${constraint.ref_schema}.` : "" }}{{ constraint.ref_table }}{{ constraint.ref_columns.length ? `(${constraint.ref_columns.join(", ")})` : "" }}</div>
+                <div v-if="constraint.definition" class="mt-1 font-mono text-px-11 text-muted-foreground break-all whitespace-pre-wrap">{{ constraint.definition }}</div>
               </div>
             </div>
           </div>
@@ -8339,7 +8376,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <div v-else class="divide-y">
               <div v-for="trigger in filteredTableTriggers" :key="trigger.name" class="p-3 text-xs">
                 <div class="font-medium truncate">{{ trigger.name }}</div>
-                <div class="mt-1 text-[11px] text-muted-foreground">{{ trigger.timing }} {{ trigger.event }}</div>
+                <div class="mt-1 text-px-11 text-muted-foreground">{{ trigger.timing }} {{ trigger.event }}</div>
               </div>
             </div>
           </div>
@@ -8371,7 +8408,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
           <div class="flex h-8 shrink-0 items-center gap-2 border-b bg-muted/20 px-3">
             <Code2 class="h-3.5 w-3.5 text-muted-foreground" />
             <span class="min-w-0 flex-1 truncate text-xs font-medium">{{ sourceTitle(sourceRow) }}</span>
-            <span v-if="sourceRow?.valid != null" class="shrink-0 rounded border px-1 py-px text-[10px] font-medium" :class="sourceRow.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
+            <span v-if="sourceRow?.valid != null" class="shrink-0 rounded border px-1 py-px text-px-10 font-medium" :class="sourceRow.valid ? 'border-emerald-500/30 text-emerald-600' : 'border-destructive/30 text-destructive'">
               {{ t(sourceRow.valid ? "objects.validStatus" : "objects.invalidStatus") }}
             </span>
             <ObjectSourceSqlPreview
@@ -8877,7 +8914,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
-  line-height: 1rem;
+  line-height: var(--dbx-object-timestamp-line);
   white-space: nowrap;
 }
 

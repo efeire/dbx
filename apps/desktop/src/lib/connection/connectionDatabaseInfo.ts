@@ -1,4 +1,4 @@
-import type { ConnectionConfig, ConnectionTestResult, DatabaseConnectionInfo, IdentifierCase } from "@/types/database";
+import type { ConnectionConfig, ConnectionConnectResult, ConnectionTestResult, DatabaseConnectionInfo, IdentifierCase, OracleConnectVariant } from "@/types/database";
 
 export type DatabaseInfoField = Exclude<keyof DatabaseConnectionInfo, "compatibilityMode">;
 
@@ -71,7 +71,32 @@ export function normalizeConnectionTestResult(value: unknown, config: Connection
   return {
     message: value.message,
     databaseInfo: normalizeDatabaseConnectionInfo(value.databaseInfo, fallbackProductName, fallbackCurrentDatabase),
+    ...oracleConnectVariantDetails(config, value.oracleConnectVariant),
   };
+}
+
+export function usesStructuredOracleConnectVariant(config: ConnectionConfig): boolean {
+  return config.db_type === "oracle" && config.oracle_connection_type !== "tns" && !config.connection_string?.trim();
+}
+
+function oracleConnectVariantDetails(config: ConnectionConfig, variant: unknown): { oracleConnectVariant?: OracleConnectVariant } {
+  if (!usesStructuredOracleConnectVariant(config)) return {};
+  switch (variant) {
+    case "service_name":
+    case "sid":
+    case "descriptor_service_name":
+    case "descriptor_sid":
+    case "legacy_service_name":
+      return { oracleConnectVariant: variant };
+    default:
+      return {};
+  }
+}
+
+export function normalizeConnectionConnectResult(value: unknown, config: ConnectionConfig): ConnectionConnectResult {
+  if (typeof value === "string") return { id: value };
+  if (!isRecord(value) || typeof value.id !== "string") throw new Error("Invalid connection response");
+  return { id: value.id, ...oracleConnectVariantDetails(config, value.oracleConnectVariant) };
 }
 
 function stableValue(value: unknown): unknown {
@@ -102,12 +127,33 @@ export function connectionConfigFingerprint(config: ConnectionConfig, sourceName
     show_database_links: _showDatabaseLinks,
     show_native_jobs: _showNativeJobs,
     show_user_admin: _showUserAdmin,
+    show_extensions: _showExtensions,
     sidebar_auto_load_all_tables: _sidebarAutoLoadAllTables,
+    show_system_schemas: _showSystemSchemas,
+    visible_schemas: _visibleSchemas,
+    schema_visibility: _schemaVisibility,
+    visible_databases: _visibleDatabases,
+    visible_database_patterns: _visibleDatabasePatterns,
+    color: _color,
+    production_badge_scope: _productionBadgeScope,
     redis_key_filter: _redisKeyFilter,
     watermark: _watermark,
     jdbc_dialect: _jdbcDialect,
+    postgres_schema_rename_proof: _postgresSchemaRenameProof,
+    edit_revision: _editRevision,
+    password_retirement_proof: _passwordRetirementProof,
     ...submittedConfig
   } = config;
+  if (config.db_type === "oracle" || config.db_type === "oceanbase-oracle") {
+    delete submittedConfig.driver_label;
+    if (submittedConfig.driver_profile === undefined || submittedConfig.driver_profile === null || submittedConfig.driver_profile === config.db_type) delete submittedConfig.driver_profile;
+    if (submittedConfig.sysdba === false) delete submittedConfig.sysdba;
+    if (Array.isArray(submittedConfig.jdbc_driver_paths) && submittedConfig.jdbc_driver_paths.length === 0) delete submittedConfig.jdbc_driver_paths;
+    if (submittedConfig.gbase_server === "") delete submittedConfig.gbase_server;
+    if (submittedConfig.informix_server === "") delete submittedConfig.informix_server;
+    if (submittedConfig.external_config === null) delete submittedConfig.external_config;
+    if (config.db_type === "oracle" && submittedConfig.oracle_connection_type === "service_name") delete submittedConfig.oracle_connection_type;
+  }
   if (submittedConfig.db_type === "mqtt" && isRecord(submittedConfig.external_config)) {
     const { savedTopics: _savedTopics, saved_topics: _savedTopicsSnake, ...mqttExternalConfig } = submittedConfig.external_config;
     submittedConfig.external_config = mqttExternalConfig;
@@ -116,6 +162,21 @@ export function connectionConfigFingerprint(config: ConnectionConfig, sourceName
   const first = fnv1a(serialized, 0x811c9dc5).toString(16).padStart(8, "0");
   const second = fnv1a(serialized, 0x9e3779b9).toString(16).padStart(8, "0");
   return `${first}${second}`;
+}
+
+export function connectionDatabaseInfoFingerprint(config: ConnectionConfig, sourceName = config.name): string {
+  // Global settings only refresh the materialized seconds for inherited fields.
+  return connectionConfigFingerprint(
+    {
+      ...config,
+      connect_timeout_secs: config.connect_timeout_inherit === true ? undefined : config.connect_timeout_secs,
+      query_timeout_secs: config.query_timeout_inherit === true ? undefined : config.query_timeout_secs,
+      write_timeout_secs: config.write_timeout_inherit === true ? undefined : config.write_timeout_secs,
+      idle_disconnect_secs: config.idle_disconnect_inherit === true ? undefined : config.idle_disconnect_secs,
+      keepalive_interval_secs: config.keepalive_interval_inherit === true ? undefined : config.keepalive_interval_secs,
+    },
+    sourceName,
+  );
 }
 
 export function databaseInfoRows(info: DatabaseConnectionInfo): DatabaseInfoRow[] {

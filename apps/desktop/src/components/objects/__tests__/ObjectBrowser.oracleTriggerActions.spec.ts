@@ -105,6 +105,10 @@ async function mountTriggerBrowser(filter: "all" | "triggers" = "triggers", conn
   const pinia = createPinia();
   setActivePinia(pinia);
   const connections = useConnectionStore();
+  vi.spyOn(connections, "readVisibleSchemaSelection").mockImplementation(async (id, database) => {
+    const names = await rpc.listSchemas(id, database);
+    return { names, infos: [], systemNames: new Set<string>(), visibleNames: names, oracleMaintainedSchemas: undefined };
+  });
   connections.connections = [connection];
   connections.connectedIds.add(connection.id);
   const host = document.createElement("div");
@@ -381,7 +385,13 @@ it.each([
     .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 20, clientY: 20 }));
   const text = i18n.global.t(action === "compile" ? "contextMenu.compileObject" : action === "enable" ? "contextMenu.enableTrigger" : "contextMenu.disableTrigger");
   const menuButtons = () => [...document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")];
-  await vi.waitFor(() => expect(menuButtons().some((item) => item.textContent?.trim() === i18n.global.t("contextMenu.viewSource"))).toBe(true));
+  const edit = await vi.waitFor(() => {
+    const item = document.querySelector<HTMLButtonElement>('[data-menu-action="menu.navigation.edit"]');
+    expect(item).not.toBeNull();
+    return item!;
+  });
+  edit.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true, clientX: 20, clientY: 20 }));
+  await nextTick();
   const menuItem = () => menuButtons().find((item) => item.textContent?.trim() === text);
   await vi.waitFor(() => expect(menuItem()).toBeDefined());
   if (recreated)
@@ -402,7 +412,7 @@ it.each([
   const sql = `ALTER TRIGGER " Trigger.Owner "." Tr""ig " ${action.toUpperCase()}${action === "compile" ? "" : ";"}`;
   expect(danger.pending!.sql).toBe(sql);
   danger.confirm();
-  await vi.waitFor(() => expect(rpc.executeQuery).toHaveBeenCalledWith(config.id, "service", sql, executionSchema, undefined, { catalog: " Catalog ", timeoutSecs: 60 }));
+  await vi.waitFor(() => expect(rpc.executeQuery).toHaveBeenCalledWith(config.id, "service", sql, executionSchema, undefined, { catalog: " Catalog ", timeoutSecs: 0 }));
   await vi.waitFor(() => expect(rpc.getObjectSource.mock.calls.length).toBeGreaterThanOrEqual(3));
   expect(rpc.getObjectSource.mock.calls.every((call) => call[2] === owner && call[3] === name && call[7]?.catalog === " Catalog ")).toBe(true);
   expect(rpc.executeQuery.mock.calls.filter((call) => !call[2].startsWith("SELECT"))).toHaveLength(1);
@@ -465,7 +475,7 @@ it.each(["menu", "keyboard", "batch-success", "batch-mixed", "batch-unknown", "b
     rowLabels()[0]
       .closest(".grid")!
       .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 20, clientY: 20 }));
-    const drop = () => [...document.querySelectorAll<HTMLButtonElement>("[data-dbx-context-menu] button")].find((button) => button.textContent?.trim() === i18n.global.t("contextMenu.dropTrigger"));
+    const drop = () => document.querySelector<HTMLButtonElement>('[data-menu-action="contextMenu.dropTrigger"]');
     await vi.waitFor(() => expect(drop()).toBeDefined());
     drop()!.click();
   } else {

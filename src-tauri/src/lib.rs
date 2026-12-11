@@ -18,6 +18,7 @@ mod startup_recovery;
 #[cfg(all(not(target_os = "windows"), not(test)))]
 #[path = "startup_recovery_noop.rs"]
 mod startup_recovery;
+mod tab_window_transfer;
 #[cfg(any(target_os = "windows", test))]
 mod webview2_legacy_css;
 #[cfg(target_os = "windows")]
@@ -2259,6 +2260,16 @@ pub fn run() {
         // through this scheme; see plugin_ui_protocol.rs.
         .register_asynchronous_uri_scheme_protocol(plugin_ui_protocol::PLUGIN_UI_SCHEME, plugin_ui_protocol::handle);
 
+    let builder = if let Some(scope) = data_dir_resolution.appearance_storage_scope(&instance_secret) {
+        builder.plugin(
+            tauri::plugin::Builder::<_, ()>::new("dbx-appearance-profile")
+                .js_init_script(format!("window.__DBX_APPEARANCE_SCOPE__ = '{scope}';"))
+                .build(),
+        )
+    } else {
+        builder
+    };
+
     let builder = if should_enable_single_instance(cfg!(debug_assertions)) {
         builder.plugin(tauri_plugin_single_instance::Builder::new().secret(instance_secret).callback(|app, args, cwd| {
             let app_open_requested = args.iter().any(|arg| commands::deep_link::is_app_open_deep_link(arg));
@@ -2336,7 +2347,9 @@ pub fn run() {
         .manage(CloseBehaviorState::new())
         .manage(WindowOwnershipState::new())
         .manage(workspace_session::WorkspaceSessionState::default())
+        .manage(tab_window_transfer::TabWindowTransferState::default())
         .manage(commands::tab_drag_preview::TabDragPreviewState::default())
+        .manage(commands::table_export::TableExportTasks::default())
         .manage(commands::plugin_file::PluginFileState::new())
         .manage(commands::plugin_media::PluginMediaState::new())
         .manage(commands::plugin_storage::PluginUiStorageState::new())
@@ -2660,6 +2673,7 @@ pub fn run() {
                 return;
             }
             if let tauri::WindowEvent::Destroyed = event {
+                window.state::<tab_window_transfer::TabWindowTransferState>().window_destroyed(window.label());
                 window
                     .app_handle()
                     .state::<workspace_session::WorkspaceSessionState>()
@@ -2831,10 +2845,14 @@ pub fn run() {
             commands::app_settings::save_open_tabs_state,
             commands::app_settings::save_detached_tab_handoff,
             commands::app_settings::load_detached_tab_handoff,
+            tab_window_transfer::advance_tab_window_transfer,
+            tab_window_transfer::restore_tab_window_ownership,
+            tab_window_transfer::report_tab_window_transaction_state,
             commands::app_settings::list_detached_tab_handoffs,
             commands::app_settings::list_workspace_window_names,
             commands::app_settings::rename_workspace_window,
             commands::app_settings::delete_detached_tab_handoff,
+            commands::app_settings::clear_detached_handoff_transaction,
             commands::app_settings::approve_detached_window_close,
             commands::app_settings::load_saved_sql_editor_positions,
             commands::app_settings::load_sql_document_bookmarks,
@@ -2897,6 +2915,8 @@ pub fn run() {
             commands::salesforce_oauth::salesforce_oauth_password_login,
             commands::salesforce_oauth::salesforce_current_user,
             commands::connection::connect_db,
+            commands::connection::connect_db_with_info,
+            commands::connection::reserve_connection_attempt,
             commands::connection::connection_final_proxy_port,
             commands::connection::disconnect_db,
             commands::connection::close_database_connection,
@@ -2911,6 +2931,8 @@ pub fn run() {
             commands::connection::connection_identifier_quote,
             commands::connection::connection_database_info,
             commands::connection::save_connection_database_info,
+            commands::connection::capture_postgres_schema_rename_target,
+            commands::connection::save_postgres_schema_rename_preferences,
             commands::connection::unlock_connection_writes,
             commands::connection::lock_connection_writes,
             commands::connection::connection_write_unlock_state,
@@ -2993,6 +3015,13 @@ pub fn run() {
             commands::tab_runtime_cache::delete_tab_runtime_cache,
             commands::query::execute_query,
             commands::pl_debug::pl_debug_bootstrap,
+            commands::pl_debug::pl_routine_supports,
+            commands::pl_debug::pl_routine_inspect,
+            commands::pl_debug::pl_routine_execute,
+            commands::pl_debug::pl_routine_status,
+            commands::pl_debug::pl_routine_cancel,
+            commands::pl_debug::pl_routine_result_page,
+            commands::pl_debug::pl_routine_release_results,
             commands::pl_debug::pl_debug_inspect,
             commands::pl_debug::pl_debug_compile,
             commands::pl_debug::pl_debug_compile_status,
@@ -3003,6 +3032,7 @@ pub fn run() {
             commands::pl_debug::pl_debug_operation,
             commands::pl_debug::pl_debug_operate,
             commands::pl_debug::pl_debug_read,
+            commands::pl_debug::pl_debug_discard_results,
             commands::query::execute_conditional_update,
             commands::query::execute_multi,
             commands::query::cancel_query,
@@ -3593,6 +3623,7 @@ pub fn run() {
             commands::transfer::cancel_transfer,
             commands::database_export::begin_database_backup_snapshot,
             commands::database_export::export_database_sql,
+            commands::database_export::plan_database_object_export,
             commands::database_export::cancel_database_export,
             commands::database_export::clear_database_export_cancellation,
             commands::database_export::database_export_destination_needs_confirmation,

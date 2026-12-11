@@ -115,8 +115,9 @@ SELECT OBJECT_NAME, TABLE_TYPE, COMMENTS
 FROM (
 SELECT t.TABLE_NAME AS OBJECT_NAME,
        'TABLE' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM ALL_TABLES t
+LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_TYPE = 'TABLE'
 WHERE t.OWNER = :1
   AND t.NESTED = 'NO'
   AND NOT EXISTS (
@@ -128,14 +129,16 @@ WHERE t.OWNER = :1
 UNION ALL
 SELECT v.VIEW_NAME AS OBJECT_NAME,
        'VIEW' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM ALL_VIEWS v
+LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = v.OWNER AND c.TABLE_NAME = v.VIEW_NAME AND c.TABLE_TYPE = 'VIEW'
 WHERE v.OWNER = :2
 UNION ALL
 SELECT mv.MVIEW_NAME AS OBJECT_NAME,
        'MATERIALIZED_VIEW' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM ALL_MVIEWS mv
+LEFT JOIN ALL_MVIEW_COMMENTS c ON c.OWNER = mv.OWNER AND c.MVIEW_NAME = mv.MVIEW_NAME
 WHERE mv.OWNER = :3
 )`
 const oracleListTablesSessionUserBaseSQL = `
@@ -143,8 +146,9 @@ SELECT OBJECT_NAME, TABLE_TYPE, COMMENTS
 FROM (
 SELECT t.TABLE_NAME AS OBJECT_NAME,
        'TABLE' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM USER_TABLES t
+LEFT JOIN USER_TAB_COMMENTS c ON c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_TYPE = 'TABLE'
 WHERE t.NESTED = 'NO'
   AND NOT EXISTS (
     SELECT 1
@@ -154,13 +158,15 @@ WHERE t.NESTED = 'NO'
 UNION ALL
 SELECT v.VIEW_NAME AS OBJECT_NAME,
        'VIEW' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM USER_VIEWS v
+LEFT JOIN USER_TAB_COMMENTS c ON c.TABLE_NAME = v.VIEW_NAME AND c.TABLE_TYPE = 'VIEW'
 UNION ALL
 SELECT mv.MVIEW_NAME AS OBJECT_NAME,
        'MATERIALIZED_VIEW' AS TABLE_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS
+       c.COMMENTS AS COMMENTS
 FROM USER_MVIEWS mv
+LEFT JOIN USER_MVIEW_COMMENTS c ON c.MVIEW_NAME = mv.MVIEW_NAME
 )`
 const oracleListTablesOrderSQL = `ORDER BY OBJECT_NAME`
 const oracleListTablesSQL = oracleListTablesBaseSQL + "\n" + oracleListTablesOrderSQL
@@ -169,13 +175,14 @@ SELECT OBJECT_NAME, OBJECT_TYPE, COMMENTS, PARENT_SCHEMA, PARENT_NAME, OBJECT_ST
 FROM (
 SELECT t.TABLE_NAME AS OBJECT_NAME,
        'TABLE' AS OBJECT_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS,
+       c.COMMENTS,
        CAST(NULL AS VARCHAR2(128)) AS PARENT_SCHEMA,
        CAST(NULL AS VARCHAR2(128)) AS PARENT_NAME,
        CAST(NULL AS VARCHAR2(8)) AS OBJECT_STATUS,
        CAST(NULL AS VARCHAR2(19)) AS CREATED_AT,
        CAST(NULL AS VARCHAR2(19)) AS UPDATED_AT
 FROM ALL_TABLES t
+LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME
 WHERE t.OWNER = :1
   AND t.NESTED = 'NO'
   AND NOT EXISTS (
@@ -192,13 +199,17 @@ SELECT o.OBJECT_NAME,
          WHEN 'MATERIALIZED VIEW' THEN 'MATERIALIZED_VIEW'
          ELSE o.OBJECT_TYPE
        END AS OBJECT_TYPE,
-       CAST(NULL AS VARCHAR2(4000)) AS COMMENTS,
+       CASE WHEN o.OBJECT_TYPE = 'MATERIALIZED VIEW' THEN mc.COMMENTS ELSE c.COMMENTS END AS COMMENTS,
        i.TABLE_OWNER AS PARENT_SCHEMA,
        i.TABLE_NAME AS PARENT_NAME,
        o.STATUS AS OBJECT_STATUS,
        TO_CHAR(o.CREATED, 'YYYY-MM-DD HH24:MI:SS') AS CREATED_AT,
        TO_CHAR(o.LAST_DDL_TIME, 'YYYY-MM-DD HH24:MI:SS') AS UPDATED_AT
 FROM ALL_OBJECTS o
+LEFT JOIN ALL_TAB_COMMENTS c
+  ON c.OWNER = o.OWNER AND c.TABLE_NAME = o.OBJECT_NAME AND c.TABLE_TYPE = o.OBJECT_TYPE
+LEFT JOIN ALL_MVIEW_COMMENTS mc
+  ON o.OBJECT_TYPE = 'MATERIALIZED VIEW' AND mc.OWNER = o.OWNER AND mc.MVIEW_NAME = o.OBJECT_NAME
 LEFT JOIN ALL_INDEXES i
   ON o.OBJECT_TYPE = 'INDEX' AND i.OWNER = o.OWNER AND i.INDEX_NAME = o.OBJECT_NAME
 WHERE o.OWNER = :2
@@ -399,13 +410,14 @@ type completionAssistantResponse struct {
 }
 
 type queryOptions struct {
-	SQL         string `json:"sql"`
-	Database    string `json:"database"`
-	Schema      string `json:"schema"`
-	MaxRows     int    `json:"maxRows"`
-	FetchSize   int    `json:"fetchSize"`
-	TimeoutSecs int    `json:"timeoutSecs"`
-	DeferLOBs   bool   `json:"deferLobs"`
+	SQL          string `json:"sql"`
+	Database     string `json:"database"`
+	Schema       string `json:"schema"`
+	MaxRows      int    `json:"maxRows"`
+	FetchSize    int    `json:"fetchSize"`
+	MaxPageBytes int    `json:"maxPageBytes"`
+	TimeoutSecs  int    `json:"timeoutSecs"`
+	DeferLOBs    bool   `json:"deferLobs"`
 	// ReportCompilationErrors is opt-in because SQL file imports and transfers
 	// legitimately create objects that stay INVALID until their dependencies exist.
 	ReportCompilationErrors bool `json:"reportCompilationErrors"`
@@ -519,6 +531,7 @@ type querySession struct {
 	columnTypes    []string
 	pending        []any
 	remaining      int
+	maxPageBytes   int
 	outputIdentity any
 }
 
@@ -707,7 +720,7 @@ type server struct {
 	// manualConn + manualTx pin one physical Oracle session for interactive
 	// commit/rollback control across multiple execute_query RPCs.
 	manualConn             *sql.Conn
-	manualTx               *sql.Tx
+	manualTx               manualTransaction
 	legacyJob              *legacyJobSession
 	datapumpMu             sync.Mutex
 	datapumps              map[string]*datapumpEntry
@@ -763,6 +776,7 @@ type runtimeServer struct {
 	plNativeEntries  map[string]*plDebugNativeEntry
 	plMetadataBusy   bool
 	plCompileEntries map[string]*plDebugNativeCompileEntry
+	routineCalls     ordinaryRoutineCalls
 }
 
 func main() {
@@ -802,9 +816,25 @@ func runOracleAgent(input io.Reader, output, diagnostics io.Writer, runtime *run
 			}
 			return
 		}
+		finishRoutine := func() {}
+		if requestEnvelope.Method == "pl_routine_execute" && !runtime.plDebugRuntime {
+			var registrationErr error
+			finishRoutine, registrationErr = runtime.routineCalls.accept(requestEnvelope.Params)
+			if registrationErr != nil {
+				encoderMu.Lock()
+				err := encoder.Encode(errorResponse(requestEnvelope.ID, registrationErr, requestEnvelope.Method, stringParam(requestEnvelope.Params, "agentSessionId")))
+				encoderMu.Unlock()
+				if err != nil {
+					fmt.Fprintf(diagnostics, "failed to write response: %v\n", err)
+					return
+				}
+				continue
+			}
+		}
 		requests.Add(1)
 		go func() {
 			defer requests.Done()
+			defer finishRoutine()
 			resp, shouldShutdown := runtime.handleLine(line)
 			encoderMu.Lock()
 			err := encoder.Encode(resp)
@@ -888,6 +918,9 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 		value, err := r.dispatchNativeDebug(method, params)
 		return value, false, err
 	}
+	if r.plDebugRuntime && (method == "pl_routine_inspect" || method == "pl_routine_execute" || method == "pl_routine_cancel") {
+		return nil, false, errors.New("ordinary routine inspection requires a workload session")
+	}
 	switch method {
 	case "handshake":
 		if r.plDebugRuntime {
@@ -901,7 +934,7 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 		return map[string]any{
 			"protocolVersion":      multiSessionProtocolVersion,
 			"agentProtocolVersion": multiSessionProtocolVersion,
-			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "multi_session", "native_job_legacy_v1", "structured_error_v1", "exact_metadata_identity_v1", "datapump_v1"},
+			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "multi_session", "native_job_legacy_v1", "structured_error_v1", "exact_metadata_identity_v1", "datapump_v1", "datapump_scoped_lifecycle_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1"},
 		}, false, nil
 	case "open_session":
 		agentSessionID := stringParam(params, "agentSessionId")
@@ -935,6 +968,14 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 			return nil, false, err
 		}
 		return map[string]bool{"ok": true}, false, nil
+	case "pl_routine_execute":
+		return r.runOrdinaryRoutine(params)
+	case "pl_routine_cancel":
+		key, err := parseOrdinaryRoutineKey(params)
+		if err != nil {
+			return nil, false, err
+		}
+		return map[string]any{"routineExecutionId": key.operation, "requested": r.routineCalls.cancel(key)}, false, nil
 	case "cancel_session":
 		if r.plDebugRuntime {
 			return nil, false, errors.New("use the original PL/SQL operation cancellation")
@@ -943,8 +984,8 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 		if err != nil {
 			return nil, false, err
 		}
-		session.server.cancelActiveQuery()
-		return map[string]bool{"ok": true}, false, nil
+		active := session.server.cancelActiveQuery()
+		return map[string]bool{"ok": true, "active": active}, false, nil
 	case "test_connection":
 		if r.plDebugRuntime {
 			return nil, false, errors.New("dedicated PL/SQL runtime cannot open test connections")
@@ -1047,7 +1088,7 @@ func (r *runtimeServer) session(agentSessionID string) (*agentSession, error) {
 	session := r.sessions[agentSessionID]
 	r.mu.RUnlock()
 	if session == nil {
-		return nil, fmt.Errorf("agent session not found: %s", agentSessionID)
+		return nil, fmt.Errorf("%w: %s", errAgentSessionNotFound, agentSessionID)
 	}
 	return session, nil
 }
@@ -1167,7 +1208,23 @@ func (s *server) handleLine(line string) (response, bool) {
 	return response{JSONRPC: "2.0", ID: req.ID, Result: result}, shutdown
 }
 
-func (s *server) dispatch(method string, params map[string]json.RawMessage) (any, bool, error) {
+func (s *server) dispatch(method string, params map[string]json.RawMessage) (_ any, _ bool, failure error) {
+	if s.hasManualTransaction() {
+		switch method {
+		case "execute_query", "execute_query_page", "fetch_query_page", "start_table_read", "fetch_table_read_page", "execute_transaction":
+			defer func() {
+				if oracleSessionConnectionLost(failure) {
+					s.releaseFailedManualSession()
+				}
+			}()
+		}
+	}
+	if tx, ok := s.manualTx.(*oracleManualTransaction); ok && tx.writeRollbackFailed {
+		switch method {
+		case "execute_query", "execute_query_page", "fetch_query_page", "start_table_read", "fetch_table_read_page", "execute_transaction":
+			return nil, false, errManualWriteRollbackUnconfirmed
+		}
+	}
 	if !keepsSessionSchemas(method, params) {
 		s.sessionSchemas.clear()
 	}
@@ -1181,7 +1238,7 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 		return map[string]any{
 			"protocolVersion":      protocolVersion,
 			"agentProtocolVersion": protocolVersion,
-			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "native_job_legacy_v1", "exact_metadata_identity_v1", "datapump_v1"},
+			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "native_job_legacy_v1", "exact_metadata_identity_v1", "datapump_v1", "datapump_scoped_lifecycle_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1"},
 		}, false, nil
 	case "connect":
 		var cp connectParams
@@ -1279,6 +1336,9 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 	case "pl_debug_resolve_target":
 		preview, err := s.previewNativeTarget(params)
 		return preview, false, err
+	case "pl_routine_inspect":
+		preview, err := s.plRoutineInspect(params)
+		return preview, false, err
 	case "execute_query":
 		var opts queryOptions
 		if err := decodeParams(params, &opts); err != nil {
@@ -1373,7 +1433,7 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 	case "oracle_datapump_stop":
 		return s.stopDatapump(stringParam(params, "operationId")), false, nil
 	case "oracle_datapump_close":
-		s.closeDatapump()
+		s.releaseDatapump(stringParam(params, "operationId"))
 		return map[string]bool{"ok": true}, false, nil
 	case "commit_manual_transaction":
 		return map[string]bool{"ok": true}, false, s.commitManualTransaction()
@@ -1610,7 +1670,12 @@ func (s *server) disconnect() error {
 		s.plConnection = nil
 	}
 	s.closeAllQuerySessions()
-	_ = s.rollbackManualTransactionQuiet()
+	if transaction, ok := s.manualTx.(*oracleManualTransaction); ok && transaction.settlementAttempted {
+		// Release the session without repeating or reversing an attempted settlement.
+		s.discardManualTransactionConnection()
+	} else {
+		_ = s.rollbackManualTransactionQuiet()
+	}
 	s.closeDatapump()
 	jobErr := s.closeLegacyJob()
 	s.dbmsOutput.reset()
@@ -1646,7 +1711,12 @@ func (s *server) beginManualTransaction(schema string) error {
 			return err
 		}
 	}
-	tx, err := conn.BeginTx(context.Background(), nil)
+	var tx manualTransaction
+	if usesOCIProfile(s.params) {
+		tx, err = conn.BeginTx(context.Background(), nil)
+	} else {
+		tx, err = beginOracleManualTransaction(conn)
+	}
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("begin manual transaction: %w", err)
@@ -1658,19 +1728,35 @@ func (s *server) beginManualTransaction(schema string) error {
 
 func (s *server) commitManualTransaction() error {
 	if s.manualTx == nil {
-		return errors.New("no manual transaction open")
+		return errManualTransactionNotOpen
+	}
+	_, thin := s.manualTx.(*oracleManualTransaction)
+	if thin {
+		s.closeAllQuerySessions()
 	}
 	err := s.manualTx.Commit()
-	s.clearManualTransaction()
+	if (err != nil && usesOCIProfile(s.params)) || oracleSessionConnectionLost(err) {
+		s.releaseFailedManualSession()
+	} else if err == nil || !thin {
+		s.clearManualTransaction()
+	}
 	return err
 }
 
 func (s *server) rollbackManualTransaction() error {
 	if s.manualTx == nil {
-		return errors.New("no manual transaction open")
+		return errManualTransactionNotOpen
+	}
+	_, thin := s.manualTx.(*oracleManualTransaction)
+	if thin {
+		s.closeAllQuerySessions()
 	}
 	err := s.manualTx.Rollback()
-	s.clearManualTransaction()
+	if (err != nil && usesOCIProfile(s.params)) || oracleSessionConnectionLost(err) {
+		s.releaseFailedManualSession()
+	} else if err == nil || !thin {
+		s.clearManualTransaction()
+	}
 	return err
 }
 
@@ -1678,8 +1764,15 @@ func (s *server) rollbackManualTransactionQuiet() error {
 	if s.manualTx == nil {
 		return nil
 	}
+	if _, thin := s.manualTx.(*oracleManualTransaction); thin {
+		s.closeAllQuerySessions()
+	}
 	err := s.manualTx.Rollback()
-	s.clearManualTransaction()
+	if err != nil && usesOCIProfile(s.params) {
+		s.releaseFailedManualSession()
+	} else {
+		s.clearManualTransaction()
+	}
 	return err
 }
 
@@ -2518,6 +2611,7 @@ func (s *server) listTables(schema string, constraints metadataListConstraints) 
 }
 
 func (s *server) listObjects(schema string, constraints metadataListConstraints) ([]objectInfo, error) {
+	requestedDefaultSchema := schema == ""
 	rawTypeOwner := schema
 	schema, err := s.metadataSchema(schema, constraints.Exact || constraints.ExactIdentity)
 	if err != nil {
@@ -2527,7 +2621,7 @@ func (s *server) listObjects(schema string, constraints metadataListConstraints)
 		rawTypeOwner = schema
 	}
 	query := oracleListObjectsQueryWithTypeOwner(schema, rawTypeOwner, constraints)
-	useSessionUser := !constraints.Exact && rawTypeOwner == schema && s.metadataSchemaIsSessionUser(schema, constraints.ExactIdentity)
+	useSessionUser := requestedDefaultSchema && !constraints.Exact && s.metadataSchemaIsSessionUser(schema, constraints.ExactIdentity)
 	if useSessionUser {
 		query = oracleListSessionUserObjectsQuery(constraints)
 	}
@@ -2559,7 +2653,9 @@ func (s *server) listObjects(schema string, constraints metadataListConstraints)
 		return nil, err
 	}
 	s.closeRows(rows)
-	s.enrichObjectComments(result, schema, useSessionUser)
+	if useSessionUser {
+		s.enrichObjectComments(result, schema, true)
+	}
 	s.enrichObjectTimestamps(result, schema, useSessionUser)
 	if constraints.Exact {
 		s.enrichExactTriggerObjects(result, schema)
@@ -3029,6 +3125,9 @@ func oracleCompletionTablesQuery(request completionAssistantRequest, preferredSc
 	if owner != "" {
 		args = append(args, owner)
 		synonymOwnerPredicate = fmt.Sprintf(" AND s.OWNER = :%d", len(args))
+		if strings.TrimSpace(request.ParentSchema) == "" {
+			synonymOwnerPredicate = fmt.Sprintf(" AND (s.OWNER = :%d OR s.OWNER = 'PUBLIC')", len(args))
+		}
 	}
 	args = append(args, preferredSchema)
 	preferredParam := len(args)
@@ -4998,7 +5097,10 @@ func (s *server) runPagedOracleSelect(sqlText string, opts queryOptions, pageSiz
 		if maxRows <= 0 {
 			maxRows = defaultMaxRows
 		}
-		session := &querySession{rows: rows, columns: columns, columnTypes: columnTypes, remaining: maxRows, outputIdentity: s.currentDBMSOutputIdentity()}
+		session := &querySession{
+			rows: rows, columns: columns, columnTypes: columnTypes, remaining: maxRows,
+			maxPageBytes: opts.MaxPageBytes, outputIdentity: s.currentDBMSOutputIdentity(),
+		}
 		result, err := readQuerySessionPage(session, pageSize)
 		result.ExecutionTimeMS = time.Since(start).Milliseconds()
 		if err != nil {
@@ -5059,7 +5161,7 @@ func oraclePagedRetrySQL(sqlText string, loadColumns oracleColumnMetaLoader, err
 func (s *server) fetchQueryPage(sessionID string, pageSize int) (queryPageResult, error) {
 	session := s.sessions[sessionID]
 	if session == nil {
-		return queryPageResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, SessionID: nil, HasMore: false}, nil
+		return queryPageResult{}, errors.New("Query session not found")
 	}
 	s.dbmsOutput.markDirty(session.outputIdentity)
 	result, err := readQuerySessionPage(session, pageSize)
@@ -5108,7 +5210,7 @@ func (s *server) startTableRead(opts queryOptions, pageSize int) (queryPageResul
 func (s *server) fetchTableReadPage(sessionID string, pageSize int) (queryPageResult, error) {
 	session := s.tableReadSessions[sessionID]
 	if session == nil {
-		return queryPageResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, SessionID: nil, HasMore: false}, nil
+		return queryPageResult{}, errors.New("Table read session not found")
 	}
 	s.dbmsOutput.markDirty(session.outputIdentity)
 	result, err := readQuerySessionPage(session, pageSize)
@@ -5180,19 +5282,28 @@ func readQuerySessionPage(session *querySession, pageSize int) (result queryPage
 		pageSize = defaultMaxRows
 	}
 	result = queryPageResult{Columns: session.columns, ColumnTypes: session.columnTypes, Rows: [][]any{}, SessionID: nil, HasMore: false}
-	for len(result.Rows) < pageSize && session.remaining > 0 {
-		if session.pending != nil {
-			result.Rows = append(result.Rows, session.pending)
+	pageBytes := int64(0)
+	for len(result.Rows) < pageSize && session.remaining > 0 &&
+		(session.maxPageBytes <= 0 || pageBytes < int64(session.maxPageBytes)) {
+		row := session.pending
+		if row != nil {
 			session.pending = nil
-			session.remaining--
-			continue
+		} else {
+			if !session.rows.Next() {
+				return result, session.rows.Err()
+			}
+			row, err = scanRow(session.rows, len(session.columns), session.columnTypes)
+			if err != nil {
+				return queryPageResult{}, err
+			}
 		}
-		if !session.rows.Next() {
-			return result, session.rows.Err()
-		}
-		row, err := scanRow(session.rows, len(session.columns), session.columnTypes)
-		if err != nil {
-			return queryPageResult{}, err
+		if session.maxPageBytes > 0 {
+			pageBytes = addPageBytes(pageBytes, pageRowBytes(row))
+			if len(result.Rows) > 0 && pageBytes > int64(session.maxPageBytes) {
+				session.pending = row
+				result.HasMore = true
+				return result, nil
+			}
 		}
 		result.Rows = append(result.Rows, row)
 		session.remaining--
@@ -5204,7 +5315,7 @@ func readQuerySessionPage(session *querySession, pageSize int) (result queryPage
 	// A full page is enough evidence that another page may exist. Do not read
 	// one extra row just to decide has_more: with a prefetch boundary this
 	// forces another Oracle round trip before the first page can be displayed.
-	if len(result.Rows) >= pageSize {
+	if len(result.Rows) >= pageSize || (session.maxPageBytes > 0 && pageBytes >= int64(session.maxPageBytes)) {
 		result.HasMore = true
 		return result, nil
 	}
@@ -5284,7 +5395,7 @@ func (s *server) executeQueryWithoutOutput(opts queryOptions) (queryResult, erro
 		}
 		s.activeCancelMu.Unlock()
 	}()
-	execResult, err := s.execContext(ctx, sqlText)
+	execResult, err := s.executeStatement(ctx, sqlText)
 	if err != nil {
 		return queryResult{}, err
 	}
@@ -6626,8 +6737,11 @@ func (s *server) queryRowsWithTimeout(sqlText string, args []any, timeoutSecs in
 	return rows, queryErr
 }
 
-func (s *server) cancelActiveQuery() {
+func (s *server) cancelActiveQuery() bool {
 	s.activeCancelMu.Lock()
+	// Retained rows can belong to an earlier page. They do not prove the
+	// incoming statement registered its cancellation context.
+	statementActive := s.statementCancel != nil || s.activeCancel != nil
 	cancels := make([]context.CancelFunc, 0, len(s.activeRows)+1)
 	if s.statementCancel != nil {
 		cancels = append(cancels, s.statementCancel)
@@ -6642,6 +6756,7 @@ func (s *server) cancelActiveQuery() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	return statementActive
 }
 
 func (s *server) closeRows(rows *sql.Rows) error {

@@ -40,6 +40,55 @@ describe("connectionStore timeout recovery", () => {
     vi.useRealTimers();
   });
 
+  it.each(["comment", "size", "comment-and-size"] as const)("initializes restored-tab directory counts without capacity prefetch in %s mode", async (mode) => {
+    vi.useRealTimers();
+    const connectDb = vi.fn().mockResolvedValue("pg-1");
+    const listTables = vi.fn().mockResolvedValue([]);
+    const listDatabaseStorage = vi.fn().mockResolvedValue([]);
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({
+      connectDb,
+      checkConnectionHealth: vi.fn().mockResolvedValue(undefined),
+      listInstalledAgents: vi.fn().mockResolvedValue([]),
+      deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
+      listDatabases: vi.fn().mockResolvedValue([{ name: "app" }]),
+      listSchemaInfos: vi.fn().mockResolvedValue([{ name: "public" }]),
+      listTables,
+      listDatabaseStorage,
+      listObjects: vi.fn().mockResolvedValue([]),
+      listExtensions: vi.fn().mockResolvedValue([]),
+      listEventTriggers: vi.fn().mockResolvedValue([]),
+      executeQuery: vi.fn().mockResolvedValue({ columns: ["schema"], rows: [["public"]] }),
+      loadSchemaCache: vi.fn().mockResolvedValue(null),
+      saveSchemaCache: vi.fn().mockResolvedValue(undefined),
+      saveConnections: vi.fn().mockResolvedValue(undefined),
+      saveSidebarLayout: vi.fn().mockResolvedValue(undefined),
+    }));
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const { useSettingsStore } = await import("@/stores/settingsStore");
+    useSettingsStore().editorSettings.sidebarObjectInfoMode = mode;
+    const store = useConnectionStore();
+    const connection = postgresConnection();
+    store.connections = [connection];
+    store.treeNodes = [{ id: connection.id, type: "connection", label: connection.name, connectionId: connection.id, children: [], isExpanded: false }];
+    await store.ensureConnected(connection.id, { activate: false });
+    expect(store.connectedIds.has(connection.id)).toBe(true);
+    expect(store.findConnectionNode(connection.id)).toBeDefined();
+    await vi.waitFor(() => {
+      expect(store.connectionErrors[connection.id]).toBeUndefined();
+      const database = store.projectRelationalNavigationTree(store.treeNodes)[0].children!.find((node) => node.type === "database");
+      expect(database?.children?.find((node) => node.type === "group-tables")?.objectCount).toBe(0);
+    });
+    expect(store.treeNodes[0].isExpanded).toBe(false);
+    expect(connectDb).toHaveBeenCalledOnce();
+    expect(listTables).toHaveBeenCalledOnce();
+    expect(listDatabaseStorage).not.toHaveBeenCalled();
+    if (mode !== "comment") {
+      await store.loadDatabases(connection.id, { force: true });
+      expect(listDatabaseStorage).toHaveBeenCalledWith(connection.id, ["app"]);
+    }
+  });
+
   it("times out connected health checks and falls back to reconnect", async () => {
     const checkConnectionHealth = vi.fn(() => new Promise(() => undefined));
     const connectDb = vi.fn().mockResolvedValue(undefined);
@@ -324,13 +373,7 @@ describe("connectionStore timeout recovery", () => {
     expect(settingsStore.editorSettings.connectTimeoutInheritConnectionIds).toEqual(["default", "inherited"]);
     expect(settingsStore.editorSettings.queryTimeoutInheritConnectionIds).toEqual(["default", "inherited"]);
     expect(settingsStore.editorSettings.timeoutInheritanceMigrationVersion).toBe(2);
-    expect(saveConnections).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ id: "default", connect_timeout_secs: 7, query_timeout_secs: 12 }),
-        expect.objectContaining({ id: "custom", connect_timeout_secs: 45, query_timeout_secs: 300 }),
-        expect.objectContaining({ id: "inherited", connect_timeout_secs: 7, query_timeout_secs: 12 }),
-      ]),
-    );
+    expect(saveConnections).not.toHaveBeenCalled();
   });
 
   it("keeps a persisted global query timeout over a stale backup when upgrading", async () => {
@@ -356,9 +399,10 @@ describe("connectionStore timeout recovery", () => {
       loadEditorSettings: vi.fn().mockResolvedValue({
         globalConnectTimeoutSecs: 20,
         globalQueryTimeoutSecs: 60,
+        queryTimeoutInheritConnectionIds: ["inherited"],
         timeoutInheritanceMigrationVersion: 1,
       }),
-      loadConnections: vi.fn().mockResolvedValue([postgresConnection({ id: "custom", connect_timeout_secs: 45, query_timeout_secs: 300 })]),
+      loadConnections: vi.fn().mockResolvedValue([postgresConnection({ id: "custom", connect_timeout_secs: 45, query_timeout_secs: 300 }), postgresConnection({ id: "inherited", query_timeout_secs: 30 })]),
       loadPinnedTreeNodeIds: vi.fn().mockResolvedValue([]),
       loadSidebarLayout: vi.fn().mockResolvedValue(null),
       loadTableVGroups: vi.fn().mockResolvedValue({}),
@@ -371,10 +415,13 @@ describe("connectionStore timeout recovery", () => {
     const { useSettingsStore } = await import("@/stores/settingsStore");
     const settingsStore = useSettingsStore();
     const { useConnectionStore } = await import("@/stores/connectionStore");
-    await useConnectionStore().initFromDisk();
+    const connectionStore = useConnectionStore();
+    await connectionStore.initFromDisk();
 
     expect(settingsStore.editorSettings.globalQueryTimeoutSecs).toBe(60);
     expect(settingsStore.editorSettings.globalConnectTimeoutSecs).toBe(20);
+    expect(connectionStore.getConfig("inherited")).toMatchObject({ query_timeout_secs: 60, query_timeout_inherit: true });
+    expect(connectionStore.getConfig("custom")).toMatchObject({ query_timeout_secs: 300, query_timeout_inherit: false });
     expect(saveEditorSettings).toHaveBeenCalledWith(expect.objectContaining({ globalQueryTimeoutSecs: 60, globalConnectTimeoutSecs: 20 }));
   });
 
@@ -516,12 +563,13 @@ describe("connectionStore timeout recovery", () => {
     expect(settingsStore.editorSettings.queryTimeoutInheritConnectionIds).toEqual([]);
   });
 
-  it("exports effective timeout snapshots for older DBX versions", async () => {
+  it("exports effective timeouts and keeps proxy credentials only in encrypted files", async () => {
     const encryptConfig = vi.fn().mockResolvedValue({ encrypted: true });
     const click = vi.fn();
+    const proxyParams = "?https_proxy=http://fixture-user:fixture-secret@proxy.test:8080;no_proxy=localhost";
     const NativeUrl = globalThis.URL;
     class TestUrl extends NativeUrl {
-      static createObjectURL = vi.fn(() => "blob:test");
+      static createObjectURL = vi.fn((_blob: Blob) => "blob:test");
       static revokeObjectURL = vi.fn();
     }
     vi.stubGlobal("document", { createElement: vi.fn(() => ({ click, href: "", download: "" })) });
@@ -531,7 +579,7 @@ describe("connectionStore timeout recovery", () => {
     vi.doMock("@/lib/backend/api", () => ({
       deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
       loadEditorSettings: vi.fn().mockResolvedValue(null),
-      loadConnections: vi.fn().mockResolvedValue([postgresConnection({ id: "inherited", connect_timeout_secs: 99, connect_timeout_inherit: true, query_timeout_secs: 99, query_timeout_inherit: true })]),
+      loadConnections: vi.fn().mockResolvedValue([postgresConnection({ id: "inherited", connect_timeout_secs: 99, connect_timeout_inherit: true, query_timeout_secs: 99, query_timeout_inherit: true, url_params: proxyParams })]),
       loadPinnedTreeNodeIds: vi.fn().mockResolvedValue([]),
       loadSidebarLayout: vi.fn().mockResolvedValue(null),
       loadTableVGroups: vi.fn().mockResolvedValue({}),
@@ -547,6 +595,10 @@ describe("connectionStore timeout recovery", () => {
     const { useConnectionStore } = await import("@/stores/connectionStore");
     const store = useConnectionStore();
     await store.initFromDisk();
+    await store.exportConnectionsToFile({ mode: "plaintext" });
+    const plaintext = await TestUrl.createObjectURL.mock.calls[0][0].text();
+    expect(JSON.parse(plaintext).connections[0].url_params).toBe("?https_proxy=http://proxy.test:8080;no_proxy=localhost");
+    expect(plaintext).not.toContain("fixture-secret");
     await store.exportConnectionsToFile({ mode: "encrypted", passphrase: "test-passphrase" });
 
     const exported = JSON.parse(encryptConfig.mock.calls[0]?.[0] as string);
@@ -555,12 +607,15 @@ describe("connectionStore timeout recovery", () => {
       connect_timeout_inherit: true,
       query_timeout_secs: 12,
       query_timeout_inherit: true,
+      url_params: proxyParams,
     });
-    expect(click).toHaveBeenCalledOnce();
+    expect(click).toHaveBeenCalledTimes(2);
   });
 
   it("applies global write, idle-disconnect, and keepalive values only to inheriting connections", async () => {
-    const saveConnections = vi.fn().mockResolvedValue(undefined);
+    const saveConnections = vi.fn().mockResolvedValue({
+      timeouts: [{ id: "inherited", write_timeout_secs: 45, idle_disconnect_secs: 600, keepalive_interval_secs: 20 }],
+    });
     vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
     vi.doMock("@/lib/backend/api", () => ({
       deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
@@ -615,7 +670,151 @@ describe("connectionStore timeout recovery", () => {
       keepalive_interval_secs: 15,
       keepalive_interval_inherit: false,
     });
-    expect(saveConnections).toHaveBeenCalled();
+    expect(saveConnections).toHaveBeenCalledExactlyOnceWith([], [], {
+      refreshTimeoutIds: ["inherited", "local"],
+      refreshTimeoutValues: {
+        write_timeout_secs: 45,
+        idle_disconnect_secs: 600,
+        keepalive_interval_secs: 20,
+      },
+    });
+  });
+
+  it("does not write a browser's older inherited timeout during reload or adopt its delayed acknowledgement", async () => {
+    type Result = import("@/types/database").ConnectionSaveResult;
+    let finishRefresh!: (result: Result) => void;
+    const saveConnections = vi.fn().mockImplementation(
+      () =>
+        new Promise<Result>((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+    const original = postgresConnection({
+      id: "shared",
+      host: "original.example.test",
+      edit_revision: "window-a",
+      connect_timeout_inherit: false,
+      query_timeout_inherit: true,
+      query_timeout_secs: 30,
+    });
+    const latest = { ...original, host: "latest.example.test", edit_revision: "window-b", query_timeout_secs: 60 };
+    const loadConnections = vi.fn().mockResolvedValueOnce([original]).mockResolvedValue([latest]);
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({
+      deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
+      loadEditorSettings: vi.fn().mockResolvedValue({ globalQueryTimeoutSecs: 30, timeoutInheritanceMigrationVersion: 2 }),
+      loadConnections,
+      loadPinnedTreeNodeIds: vi.fn().mockResolvedValue([]),
+      loadSidebarLayout: vi.fn().mockResolvedValue(null),
+      loadTableVGroups: vi.fn().mockResolvedValue({}),
+      loadTunnelProfiles: vi.fn().mockResolvedValue([]),
+      saveConnections,
+      saveEditorSettings: vi.fn().mockResolvedValue(undefined),
+      saveSidebarLayout: vi.fn().mockResolvedValue(undefined),
+    }));
+
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const store = useConnectionStore();
+    await store.initFromDisk();
+    expect(saveConnections).not.toHaveBeenCalled();
+    const refresh = store.applyGlobalTimeouts({ queryTimeoutSecs: 45 });
+    await store.reloadFromDisk();
+    finishRefresh({ timeouts: [{ id: "shared", query_timeout_secs: 45 }] });
+    await refresh;
+
+    expect(saveConnections).toHaveBeenCalledExactlyOnceWith([], [], {
+      refreshTimeoutIds: ["shared"],
+      refreshTimeoutValues: { query_timeout_secs: 45 },
+    });
+    expect(store.getConfig("shared")).toMatchObject({ host: "latest.example.test", edit_revision: "window-b", query_timeout_secs: 60 });
+  });
+
+  it("sends the browser's legacy inheritance only for an explicit global change and renews its revision", async () => {
+    const old = postgresConnection({ id: "legacy", edit_revision: "first", query_timeout_secs: 30 });
+    let finishFirst!: (result: import("@/types/database").ConnectionSaveResult) => void;
+    const saveConnections = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        timeouts: [{ id: "legacy", query_timeout_secs: 90, edit_revision: "third" }],
+      });
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({
+      loadEditorSettings: vi.fn().mockResolvedValue({ timeoutInheritanceMigrationVersion: 2, queryTimeoutInheritConnectionIds: ["legacy"] }),
+      loadConnections: vi.fn().mockResolvedValue([old]),
+      loadPinnedTreeNodeIds: vi.fn().mockResolvedValue([]),
+      loadSidebarLayout: vi.fn().mockResolvedValue(null),
+      loadTableVGroups: vi.fn().mockResolvedValue({}),
+      loadTunnelProfiles: vi.fn().mockResolvedValue([]),
+      saveConnections,
+      saveEditorSettings: vi.fn().mockResolvedValue(undefined),
+    }));
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const store = useConnectionStore();
+    await store.initFromDisk();
+    expect(saveConnections).not.toHaveBeenCalled();
+    expect(store.getConfig("legacy")).toMatchObject({ query_timeout_secs: 30, query_timeout_inherit: true });
+    const first = store.applyGlobalTimeouts({ queryTimeoutSecs: 60 });
+    await vi.waitFor(() => expect(saveConnections).toHaveBeenCalledTimes(1));
+    const second = store.applyGlobalTimeouts({ queryTimeoutSecs: 90 });
+    await Promise.resolve();
+    expect(saveConnections).toHaveBeenCalledTimes(1);
+    finishFirst({ timeouts: [{ id: "legacy", query_timeout_secs: 60, edit_revision: "second" }] });
+    await Promise.all([first, second]);
+
+    expect(saveConnections.mock.calls.map(([, , options]) => options.browserLegacyTimeoutInheritance.legacy.revision)).toEqual(["first", "second"]);
+    expect(saveConnections.mock.calls[0][2].browserLegacyTimeoutInheritance.legacy.inheritance).toMatchObject({ query_timeout_inherit: true, write_timeout_inherit: false });
+    expect(store.getConfig("legacy")).toMatchObject({ query_timeout_secs: 90, edit_revision: "third" });
+  });
+
+  it("keeps a local deletion and addition when a previously read connection list arrives later", async () => {
+    const old = postgresConnection({ id: "old", edit_revision: "original", connect_timeout_inherit: false, query_timeout_inherit: false });
+    let resolveRead!: (rows: ConnectionConfig[]) => void;
+    const loadConnections = vi
+      .fn()
+      .mockResolvedValueOnce([old])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRead = resolve;
+          }),
+      );
+    const saveConnections = vi.fn().mockImplementation(async (rows: ConnectionConfig[]) => ({
+      connections: rows.map((row) => ({ ...row, edit_revision: "accepted" })),
+    }));
+    vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
+    vi.doMock("@/lib/backend/api", () => ({
+      deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
+      deleteTableVGroupsForConnection: vi.fn().mockResolvedValue(undefined),
+      loadEditorSettings: vi.fn().mockResolvedValue({ timeoutInheritanceMigrationVersion: 2 }),
+      loadConnections,
+      loadPinnedTreeNodeIds: vi.fn().mockResolvedValue([]),
+      loadSidebarLayout: vi.fn().mockResolvedValue(null),
+      loadTableVGroups: vi.fn().mockResolvedValue({}),
+      loadTunnelProfiles: vi.fn().mockResolvedValue([]),
+      saveConnections,
+      saveEditorSettings: vi.fn().mockResolvedValue(undefined),
+      savePinnedTreeNodeIds: vi.fn().mockResolvedValue(undefined),
+      saveSidebarLayout: vi.fn().mockResolvedValue(undefined),
+    }));
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const store = useConnectionStore();
+    await store.initFromDisk();
+    const reloading = store.reloadFromDisk();
+    await vi.waitFor(() => expect(loadConnections).toHaveBeenCalledTimes(2));
+    await store.removeConnections(["old"]);
+    await store.addConnection(postgresConnection({ id: "new" }));
+    resolveRead([old]);
+    await reloading;
+
+    expect(store.getConfig("old")).toBeUndefined();
+    expect(store.getConfig("new")).toMatchObject({ id: "new", edit_revision: "accepted" });
+    expect(saveConnections).toHaveBeenCalledTimes(2);
   });
 
   it("defaults missing write/idle-disconnect/keepalive inherit flags to false for existing connections", async () => {
@@ -887,6 +1086,9 @@ describe("connectionStore timeout recovery", () => {
     vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
     vi.doMock("@/lib/backend/api", () => ({
       connectDb,
+      listDatabases: vi.fn().mockResolvedValue([]),
+      loadSchemaCache: vi.fn().mockResolvedValue(null),
+      saveSchemaCache: vi.fn().mockResolvedValue(undefined),
       deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
       disconnectDb,
       listInstalledAgents: vi.fn().mockResolvedValue([]),
@@ -1002,6 +1204,7 @@ describe("connectionStore timeout recovery", () => {
     vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
     vi.doMock("@/lib/backend/api", () => ({
       connectDb,
+      listDatabases: vi.fn().mockResolvedValue([]),
       deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
       disconnectDb,
       loadSchemaCache: vi.fn().mockResolvedValue(null),
@@ -1031,10 +1234,9 @@ describe("connectionStore timeout recovery", () => {
     const firstAttempt = connectDb.mock.calls[0]?.[1];
 
     const disconnect = store.disconnect(connection.id);
-    expect(disconnectDb).toHaveBeenCalledWith(connection.id, firstAttempt);
-    expect(store.connectedIds.has(connection.id)).toBe(false);
-    expect(store.treeNodes[0]?.isLoading).toBe(false);
-    expect(store.treeNodes[0]?.isExpanded).toBe(false);
+    await vi.waitFor(() => expect(disconnectDb).toHaveBeenCalledWith(connection.id, firstAttempt, { protectTransactions: true, forgetSessionPassword: false }));
+    expect(store.connectedIds.has(connection.id)).toBe(true);
+    expect(store.treeNodes[0]?.isExpanded).toBe(true);
 
     await store.connect(connection);
     expect(connectDb).toHaveBeenCalledTimes(2);
@@ -1065,6 +1267,7 @@ describe("connectionStore timeout recovery", () => {
     vi.doMock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: () => false }));
     vi.doMock("@/lib/backend/api", () => ({
       connectDb,
+      connectionIsOpen: vi.fn().mockResolvedValue(false),
       deleteSchemaCachePrefix: vi.fn().mockResolvedValue(undefined),
       disconnectDb,
       listInstalledAgents: vi.fn().mockResolvedValue([]),
@@ -1083,7 +1286,7 @@ describe("connectionStore timeout recovery", () => {
     const firstAttempt = connectDb.mock.calls[0]?.[1];
 
     const disconnect = store.disconnect(connection.id);
-    expect(disconnectDb).toHaveBeenCalledWith(connection.id, firstAttempt);
+    await vi.waitFor(() => expect(disconnectDb).toHaveBeenCalledWith(connection.id, firstAttempt, { protectTransactions: true, forgetSessionPassword: false }));
 
     await expect(store.connect(connection)).rejects.toThrow("reconnect failed");
     expect(store.connectionErrors[connection.id]).toBe("reconnect failed");
@@ -1126,7 +1329,7 @@ describe("connectionStore timeout recovery", () => {
     const activeAttempt = connectDb.mock.calls[0]?.[1];
 
     await store.disconnect(connection.id);
-    expect(disconnectDb).toHaveBeenCalledWith(connection.id, activeAttempt);
+    expect(disconnectDb).toHaveBeenCalledWith(connection.id, activeAttempt, { protectTransactions: true, forgetSessionPassword: false });
     expect(store.connectedIds.has(connection.id)).toBe(false);
 
     resolveConnect(connection.id);

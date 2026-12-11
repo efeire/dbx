@@ -52,6 +52,11 @@ vi.mock("@/stores/connectionStore", () => ({
     treeClipboard: null,
     ensureConnected: mocks.ensureConnected,
     getConfig: () => connection,
+    schemaChoiceRevision: () => 0,
+    readVisibleSchemaSelection: async (...args: unknown[]) => {
+      const names = await mocks.listSchemas(...args);
+      return { names, infos: [], systemNames: new Set<string>(), visibleNames: names, oracleMaintainedSchemas: undefined };
+    },
     tableNameFilterForScope: () => undefined,
     orderByPinnedTreeNodes: (rows: unknown[]) => rows,
     refreshObjectListTreeNode: mocks.refreshObjectListTreeNode,
@@ -226,7 +231,7 @@ async function mountOracleBrowserWithSchema() {
 }
 
 function rowFor(host: HTMLElement, name: string): HTMLElement {
-  const row = [...host.querySelectorAll<HTMLElement>(".grid.h-\\[34px\\]")].find((element) => element.textContent?.includes(name));
+  const row = [...host.querySelectorAll<HTMLElement>(".dbx-object-list-row")].find((element) => element.textContent?.includes(name));
   expect(row, name).toBeDefined();
   return row!;
 }

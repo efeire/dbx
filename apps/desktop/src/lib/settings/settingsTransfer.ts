@@ -1,7 +1,19 @@
 import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX } from "@/lib/sidebar/sidebarHoverSettings";
 import { EDITOR_SETTINGS_DRAFT_KEYS, editorSettingsDraftFromSettings, type EditorSettingsDraftKey, type EditorSettingsImportPatch } from "./editorSettingsDraft";
 import { DEFAULT_TOOLBAR_ITEM_ORDER, normalizePinnedToolbarMenuItems, type ToolbarItemKey } from "./toolbarCustomization";
-import { DEFAULT_CUSTOM_THEME_COLORS, DEFAULT_CUSTOM_THEME_DDL_COLORS, DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, DEFAULT_TOOLBAR_ITEMS, normalizeDesktopSettings, normalizeEditorSettings, isSidebarConnectionIconStyle, type DesktopSettings, type EditorSettings } from "@/stores/settingsStore";
+import {
+  DEFAULT_CUSTOM_THEME_COLORS,
+  DEFAULT_CUSTOM_THEME_DDL_COLORS,
+  DEFAULT_DESKTOP_SETTINGS,
+  DEFAULT_EDITOR_SETTINGS,
+  DEFAULT_TOOLBAR_ITEMS,
+  EXPORT_ROW_LIMIT_PREFERENCE_VERSION,
+  normalizeDesktopSettings,
+  normalizeEditorSettings,
+  isSidebarConnectionIconStyle,
+  type DesktopSettings,
+  type EditorSettings,
+} from "@/stores/settingsStore";
 import type { AppThemeMode } from "@/lib/app/appTheme";
 import { EDITOR_MAX_FONT_SIZE, EDITOR_MIN_FONT_SIZE } from "@/lib/editor/editorZoom";
 import { MAX_SQL_EDITOR_LINE_HEIGHT, MIN_SQL_EDITOR_LINE_HEIGHT } from "@/lib/editor/sqlEditorLineHeight";
@@ -121,15 +133,15 @@ export function buildSettingsTransferFilename(date = new Date()): string {
 
 /**
  * Serializes the saved editor settings into the transfer format. The draft
- * helper provides the whitelist, deep cloning and per-key normalization, so
- * the payload never contains fields outside `EDITOR_SETTINGS_DRAFT_KEYS`.
+ * helper provides the whitelist, deep cloning and per-key normalization.
+ * The export row limit includes a marker for interpreting the saved choice.
  * The optional extras add the `appearance`/`desktop` sections; files written
  * by older versions simply lack them.
  */
 export function serializeSettingsTransfer(settings: EditorSettings, meta: SettingsTransferExportMeta = {}, extras: SettingsTransferExtras = {}, options: SettingsTransferExportOptions = {}): string {
   const desktopSettings = extras.desktopSettings ? pickTransferableDesktopSettings(extras.desktopSettings) : {};
   const omittedToolbarItems = new Set(options.omitToolbarItemKeys ?? []);
-  const editor = editorSettingsDraftFromSettings(settings);
+  const editor = { ...editorSettingsDraftFromSettings(settings), exportRowLimitPreferenceVersion: EXPORT_ROW_LIMIT_PREFERENCE_VERSION };
   const editorPayload =
     omittedToolbarItems.size === 0
       ? editor
@@ -154,7 +166,27 @@ export function serializeSettingsTransfer(settings: EditorSettings, meta: Settin
 const SETTINGS_TRANSFER_CATEGORY_ORDER: readonly SettingsTransferCategoryId[] = ["appearance", "editor", "formatter", "navigation", "data", "shortcuts", "snippets", "other"];
 
 const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readonly EditorSettingsDraftKey[]> = {
-  appearance: ["fontFamily", "fontSize", "tableFontFamily", "uiFontFamily", "uiScale", "fontSmoothing", "theme", "customThemes", "activeCustomThemeId", "backgroundImage", "toolbarItems", "toolbarItemOrder", "welcomePageMode", "webLogoPosition", "sidebarConnectionIconStyle"],
+  appearance: [
+    "uiFontFamily",
+    "sidebarFontSize",
+    "aiFontFamily",
+    "aiFontSize",
+    "fontFamily",
+    "fontSize",
+    "tableFontFamily",
+    "tableFontSize",
+    "uiScale",
+    "fontSmoothing",
+    "theme",
+    "customThemes",
+    "activeCustomThemeId",
+    "backgroundImage",
+    "toolbarItems",
+    "toolbarItemOrder",
+    "welcomePageMode",
+    "webLogoPosition",
+    "sidebarConnectionIconStyle",
+  ],
   editor: [
     "sqlLineHeight",
     "executeMode",
@@ -180,6 +212,7 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "sequenceCompletionEnabled",
     "sortCompletionColumnsAlphabetically",
     "selectFirstCompletionOnOpen",
+    "compactSqlCompletionSources",
     "completionAutoActivationDelayMs",
     "completionTriggerMode",
     "completionMatchMode",
@@ -193,6 +226,7 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "restoreSqlFromSourcePasteEnabled",
     "sqlSemanticDiagnosticsMode",
     "confirmDangerousSqlExecution",
+    "confirmFullScriptExecution",
     "continueOnErrorOnBatch",
     "confirmUnsavedSqlClose",
     "appCloseUnsavedTabsMode",
@@ -227,6 +261,7 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "sidebarColumnDoubleClickAction",
     "sidebarObjectDisplay",
     "sidebarSimpleHideIndexes",
+    "sidebarShowTreeTools",
     "routineSourceOpenMode",
     "sidebarTableSearchEnabled",
     "sidebarSearchOpenedDatabasesOnly",
@@ -256,7 +291,6 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "sidebarHoverDelay",
     "sidebarShowTooltips",
     "sidebarIndent",
-    "sidebarFontSize",
     "sidebarDensity",
     "sidebarHiddenTablePrefixes",
     "sidebarCopyTableNameSeparator",
@@ -351,6 +385,8 @@ const KEY_TO_CATEGORY = new Map<string, SettingsTransferCategoryId>();
 for (const [category, keys] of Object.entries(SETTINGS_TRANSFER_CATEGORY_KEYS) as [SettingsTransferCategoryId, readonly EditorSettingsDraftKey[]][]) {
   for (const key of keys) KEY_TO_CATEGORY.set(key, category);
 }
+// Cloud snapshots store the migration marker with the values it describes.
+KEY_TO_CATEGORY.set("typographyVersion", "appearance");
 
 export function transferCategoryForKey(key: string): SettingsTransferCategoryId | undefined {
   return KEY_TO_CATEGORY.get(key);
@@ -430,6 +466,7 @@ const PASS_THROUGH_BOOLEAN_KEYS = [
   "sequenceCompletionEnabled",
   "fontSmoothing",
   "confirmDangerousSqlExecution",
+  "confirmFullScriptExecution",
   "confirmUnsavedSqlClose",
   "showColumnCommentsInHeader",
   "dataGridColumnCommentsInInfoArea",
@@ -817,6 +854,9 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
   }
 
   const editorObject = isPlainObject(editor) ? editor : {};
+  if (editorObject.exportRowLimitEnabled === true && editorObject.exportRowLimitPreferenceVersion !== EXPORT_ROW_LIMIT_PREFERENCE_VERSION) {
+    editorObject.exportRowLimitEnabled = false;
+  }
   const presentKeys = EDITOR_SETTINGS_DRAFT_KEYS.filter((key) => key in editorObject);
   if (presentKeys.length === 0 && desktopKeys.length === 0 && themeMode === undefined) return { ok: false, error: { code: "empty-settings" } };
 

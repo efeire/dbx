@@ -21,7 +21,6 @@ import { provideTabUiState } from "@/lib/tabs/tabUiState";
 import { shouldPinResultRunOnClick } from "@/lib/tabs/resultRunPin";
 import {
   Check,
-  ChevronsDown,
   CheckSquare2,
   Columns3,
   Columns3Cog,
@@ -77,9 +76,11 @@ import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomC
 import { Switch } from "@/components/ui/switch";
 import LightTooltip from "@/components/ui/LightTooltip.vue";
 import HelpTooltip from "@/components/ui/tooltip/HelpTooltip.vue";
+import { oracleDeclarationDiagnosticOffset } from "@/lib/table/routineSourceDiagnosticOffset";
 import ColumnInfoPanel from "@/components/editor/ColumnInfoPanel.vue";
 import QueryLoadingState from "@/components/common/QueryLoadingState.vue";
 const PlDebugPanel = defineAsyncComponent(() => import("@/components/debug/PlDebugPanel.vue"));
+const RoutineExecutionPanel = defineAsyncComponent(() => import("@/components/objects/RoutineExecutionPanel.vue"));
 import QueryErrorActions from "@/components/common/QueryErrorActions.vue";
 import QueryMessagesView from "@/components/layout/QueryMessagesView.vue";
 import QueryResultToolbarActions from "@/components/layout/QueryResultToolbarActions.vue";
@@ -101,8 +102,7 @@ import { objectDependencyTarget, type ObjectDependencyTarget, type ObjectDetails
 import DataGridFreezeFirstColumnControl from "@/components/grid/DataGridFreezeFirstColumnControl.vue";
 import DataGridStatusSqlControl from "@/components/grid/DataGridStatusSqlControl.vue";
 import DataGridExportOptionsControl from "@/components/grid/DataGridExportOptionsControl.vue";
-import DataGridExportMenu from "@/components/grid/DataGridExportMenu.vue";
-import type { LightDropdownItem } from "@/components/ui/LightDropdown.vue";
+import DataGridToolbarExportActions, { type DataGridExportActionsHandle } from "@/components/grid/DataGridToolbarExportActions.vue";
 import type { DataGridSqlPreview } from "@/components/grid/dataGridSqlPreview";
 import DataGridCopyFormatControl from "@/components/grid/DataGridCopyFormatControl.vue";
 import DataGridFontFamilyControl from "@/components/grid/DataGridFontFamilyControl.vue";
@@ -223,8 +223,8 @@ import type { ExportReadControl } from "@/lib/export/snapshotCompletion";
 import type { SqlInsertMode } from "@/lib/export/sqlInsertMode";
 import { promptExportSavePath } from "@/lib/export/exportPath";
 import { queryResultExportBaseName } from "@/lib/export/saveTextFile";
-import { applyMongoGridChangesToDocument, applyMongoGridChangesToDocumentBaseline, serializeMongoDeleteId, serializeMongoDocumentId, type MongoInputValue } from "@/lib/mongo/mongoDocumentValues";
-import { buildMongoQueryResultOperations, formatMongoQueryResultOperationPreview } from "@/lib/mongo/mongoQueryResultEditing";
+import { applyMongoGridChangesToDocument, applyMongoGridChangesToDocumentBaseline, type MongoInputValue } from "@/lib/mongo/mongoDocumentValues";
+import { captureMongoWriteLocation, mongoQueryWriteDocument, mongoQueryWriteSource, prepareMongoQueryResultWrite, registerMongoQueryWriteSource, sameMongoWriteLocation } from "@/lib/mongo/mongoQueryResultEditing";
 import { buildInfluxDbV1DeleteStatements, canDeleteInfluxDbV1Row, resolveInfluxDbV1DeleteTarget } from "@/lib/influxdb/influxDbV1Delete";
 import type { DataGridSortMode } from "@/lib/dataGrid/dataGridSort";
 import { isDataGridToolbarCompact, type DataGridReloadIntent, type DataGridToolbarActionCapability } from "@/lib/dataGrid/dataGridToolbar";
@@ -250,45 +250,40 @@ import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAcc
 import { mysqlDataCharsetEnabled } from "@/lib/connection/mysqlDataCharset";
 import { isAiRedisConsoleTarget, type AiConversationBinding } from "@/lib/ai/aiConversationBinding";
 
-type DataGridHandle = DataGridColumnLayoutHandle & {
-  exportMenuItems: LightDropdownItem[];
-  exportWarning: string;
-  exportAllResultsHint?: string;
-  selectExportMenuItem: (value: string) => void;
-  loadAllToolbarState: { visible: boolean; disabled: boolean };
-  loadAllRowsAndGoToLast: () => void;
-  tableInfoToolbarCapability: DataGridToolbarActionCapability;
-  goToColumnToolbarCapability: DataGridToolbarActionCapability;
-  onToolbarRefresh: () => Promise<void> | void;
-  focusSearch: (target?: Element | null) => boolean;
-  focusWhere: () => boolean;
-  focusGrid: () => boolean;
-  copyActiveResult: (isValid?: () => boolean) => Promise<boolean>;
-  openGoToColumn: () => boolean;
-  openCellDetailSearch: () => boolean;
-  nullColumnsHidden: boolean;
-  allNullColumnCount: number;
-  allEmptyColumnCount: number;
-  canToggleAllNullColumns: boolean;
-  toggleAllNullColumns: () => void;
-  defaultCopyPreference: string;
-  defaultCopyPreferenceLabel: string;
-  copyPreferenceMenuItems: Array<{ value: string; label: string; disabled?: boolean; separatorBefore?: boolean }>;
-  setDefaultCopyPreference: (value: string) => void;
-  openExtractorConfiguration: () => void;
-  showDdl: boolean;
-  toggleDdl: (tab?: TableInfoTab) => void;
-  canOpenTableStructureEditor: boolean;
-  openTableStructureEditor: (tab?: TableInfoTab) => boolean;
-  multiRowTranspose: boolean;
-  setMultiRowTranspose: (value: boolean) => void;
-  exportCsv: () => Promise<void>;
-  exportJson: () => Promise<void>;
-  exportSql: () => Promise<void>;
-  exportXlsx: () => Promise<void>;
-  exportResultSheetsXlsx: (sheets: DataGridExportSheet[]) => Promise<void>;
-  openXlsx: () => Promise<void>;
-};
+type DataGridHandle = DataGridColumnLayoutHandle &
+  DataGridExportActionsHandle & {
+    tableInfoToolbarCapability: DataGridToolbarActionCapability;
+    goToColumnToolbarCapability: DataGridToolbarActionCapability;
+    onToolbarRefresh: () => Promise<void> | void;
+    focusSearch: (target?: Element | null) => boolean;
+    focusWhere: () => boolean;
+    focusGrid: () => boolean;
+    copyActiveResult: (isValid?: () => boolean) => Promise<boolean>;
+    openGoToColumn: () => boolean;
+    openCellDetailSearch: () => boolean;
+    nullColumnsHidden: boolean;
+    allNullColumnCount: number;
+    allEmptyColumnCount: number;
+    canToggleAllNullColumns: boolean;
+    toggleAllNullColumns: () => void;
+    defaultCopyPreference: string;
+    defaultCopyPreferenceLabel: string;
+    copyPreferenceMenuItems: Array<{ value: string; label: string; disabled?: boolean; separatorBefore?: boolean }>;
+    setDefaultCopyPreference: (value: string) => void;
+    openExtractorConfiguration: () => void;
+    showDdl: boolean;
+    toggleDdl: (tab?: TableInfoTab) => void;
+    canOpenTableStructureEditor: boolean;
+    openTableStructureEditor: (tab?: TableInfoTab) => boolean;
+    multiRowTranspose: boolean;
+    setMultiRowTranspose: (value: boolean) => void;
+    exportCsv: () => Promise<void>;
+    exportJson: () => Promise<void>;
+    exportSql: () => Promise<void>;
+    exportXlsx: () => Promise<void>;
+    exportResultSheetsXlsx: (sheets: DataGridExportSheet[]) => Promise<void>;
+    openXlsx: () => Promise<void>;
+  };
 
 type SearchableBrowserHandle = {
   focusSearch: (target?: Element | null) => boolean;
@@ -324,6 +319,7 @@ const emit = defineEmits<ContentAreaSurfaceEmits & { toggleResultFullscreen: [bu
 const { t } = useI18n();
 const resultFullscreenLabel = computed(() => t(props.resultFullscreen ? "editor.exitFullscreenResultsPane" : "editor.fullscreenResultsPane"));
 const queryStore = useQueryStore();
+const activeTabTransferPending = computed(() => !!props.activeTab && queryStore.isTabWindowTransferPending(props.activeTab.id));
 const connectionStore = useConnectionStore();
 const productionSafetyStore = useProductionSafetyStore();
 function updateStructureDraft(draft: TableStructureEditorDraft | undefined, originTabId?: string) {
@@ -402,7 +398,7 @@ const columnInfoError = ref<string | undefined>(undefined);
 const dataGridRef = ref<DataGridHandle>();
 const queryEditorRef = ref<InstanceType<typeof QueryEditor>>();
 const elasticsearchJsonResponsePanelRef = ref<ElasticsearchJsonResponsePanelHandle>();
-const tableStructureEditorRef = ref<{ applyChanges: () => Promise<boolean>; focusSearch: () => boolean }>();
+const tableStructureEditorRef = ref<{ applyChanges: () => Promise<boolean>; focusSearch: () => boolean; saving: boolean }>();
 const standaloneResultToolbarRef = ref<HTMLElement | null>(null);
 const resultToolbarRef = ref<HTMLElement | null>(null);
 const standaloneResultToolbarWidth = ref(0);
@@ -421,6 +417,8 @@ const { tier: dataToolbarTier } = useToolbarOverflow(dataToolbarRef, [
   // action set grows at that point, so the row must be re-measured.
   () => !!dataGridRef.value?.canOpenTableStructureEditor,
   () => !!dataGridRef.value?.goToColumnToolbarCapability?.visible,
+  () => !!dataGridRef.value?.exportToolbarVisible,
+  () => !!dataGridRef.value?.loadAllToolbarState?.visible,
   // Hidden labels remove text without resizing the row; the breadcrumb shows
   // the connection name, whose width can change on rename.
   () => hideToolbarLabels.value,
@@ -454,8 +452,9 @@ const pluginFilesystemTabRef = ref<{ refresh: () => Promise<unknown> }>();
 const activeTableMeta = computed(() => props.activeTab.tableMeta);
 const activeDataTabTableMeta = computed(() => tableMetaForDataTab(props.activeTab));
 const activeResultExecutionTarget = computed(() => queryStore.activeResultExecutionTarget(props.activeTab.id));
+const activeResultLocation = computed(() => activeResultExecutionTarget.value ?? props.activeTab);
 const activeResultConnection = computed(() => (activeResultExecutionTarget.value ? connectionStore.getConfig(activeResultExecutionTarget.value.connectionId) : props.activeConnection));
-const activeResultConnectionId = computed(() => activeResultExecutionTarget.value?.connectionId ?? props.activeTab.connectionId);
+const activeResultConnectionId = computed(() => activeResultLocation.value.connectionId);
 // Row/column locate only makes sense for SQL editor tabs: data/preview tabs have
 // no user statement to map the backend position onto. Engines without a typed
 // position (Oracle) report it in the error text, so the label falls back to the
@@ -465,8 +464,8 @@ const activeResultErrorPosition = computed(() => {
   if (props.activeTab.mode !== "query") return undefined;
   return sqlErrorDisplayPosition(activeResultErrorOffsetOptions());
 });
-const activeResultDatabase = computed(() => activeResultExecutionTarget.value?.database ?? props.activeTab.database);
-const activeResultSchema = computed(() => activeResultExecutionTarget.value?.schema ?? props.activeTab.schema);
+const activeResultDatabase = computed(() => activeResultLocation.value.database);
+const activeResultSchema = computed(() => activeResultLocation.value.schema);
 const graphViewKey = computed(() => JSON.stringify([props.activeTab.id, props.activeTab.resultViewGeneration, props.activeTab.activeResultRunId, props.activeTab.activeResultIndex, activeResultConnectionId.value, activeResultDatabase.value]));
 const activeEffectiveDatabaseType = computed(() => effectiveDatabaseTypeForConnection(activeResultConnection.value));
 const debugRoutine = computed(() => {
@@ -506,9 +505,30 @@ const packageProcedureContext = computed(() => {
 const packageProcedureTarget = shallowRef<OraclePackageProcedureTarget & { catalog?: string; databaseType: "oracle" | "oceanbase-oracle" }>();
 const packageProcedureOpen = ref(false);
 
-function openPackageProcedure(member: OraclePackageMemberEntry) {
+let packageRoutineOpen: object | undefined;
+async function openPackageProcedure(member: OraclePackageMemberEntry) {
   const context = packageProcedureContext.value;
-  if (!context || member.isFunction || queryStore.isTabDirty(props.activeTab)) return;
+  if (!context || queryStore.isTabDirty(props.activeTab)) return;
+  const opening = {};
+  packageRoutineOpen = opening;
+  const current = () => packageRoutineOpen === opening && packageProcedureContext.value === context && !queryStore.isTabDirty(props.activeTab);
+  if (props.activeConnection?.driver_profile?.trim().toLowerCase() !== "oci") {
+    try {
+      const supported = await api.plRoutineSupports(context.connectionId, context.database);
+      if (!current()) return;
+      if (supported) {
+        queryStore.openRoutineExecution({ connectionId: context.connectionId, database: context.database, schema: context.schema, objectName: member.databaseName, packageName: context.packageName, objectType: member.isFunction ? "FUNCTION" : "PROCEDURE" });
+        return;
+      }
+    } catch (error) {
+      if (current()) toast(String(error), 5000);
+      return;
+    }
+  }
+  if (member.isFunction) {
+    toast(t("routineExecution.signatureUnavailable"), 5000);
+    return;
+  }
   packageProcedureTarget.value = { ...context, member };
   packageProcedureOpen.value = true;
 }
@@ -924,7 +944,7 @@ async function loadQueryResultSourceDdl(): Promise<string | undefined> {
     connectionId: activeResultConnectionId.value,
     database: activeResultDatabase.value,
     schema: activeResultSchema.value,
-    catalog: props.activeTab.catalog,
+    catalog: activeResultLocation.value.catalog,
     clientSessionId: props.activeTab.resultClientSessionId ?? props.activeTab.id,
     txnSessionId: props.activeTab.autoCommit === false ? props.activeTab.txnSessionId : undefined,
   });
@@ -1095,6 +1115,7 @@ const resultMessages = computed<QueryMessage[]>(() => {
 const resultMessageCount = computed(() => resultMessages.value.length);
 const canShowMessagesOutput = computed(() => resultMessageCount.value > 0);
 const showStandaloneResultToolbar = computed(() => activeElasticsearchJsonResponse.value || props.activeOutputView !== "result" || (redisResultViewMode.value === "console" && canShowRedisConsoleOutput.value) || !props.activeTab.result || !hasTabularResult.value);
+const showResultGridExportActions = computed(() => props.activeOutputView === "result" && redisResultViewMode.value === "grid" && hasTabularResult.value && !activeElasticsearchJsonResponse.value && !showElasticsearchRawJson.value && !!dataGridRef.value);
 const standaloneResultToolbarCompact = computed(() => isDataGridToolbarCompact(standaloneResultToolbarWidth.value, standaloneResultToolbarViewportWidth.value));
 
 async function saveGraphProperty(entity: GraphNode | GraphEdge, property: GraphProperty, value: string | boolean): Promise<GraphProperty | undefined> {
@@ -1184,31 +1205,53 @@ type MongoQueryGridChanges = {
 const mongoQueryResultSaveHandler = computed<CustomSaveHandler | undefined>(() => {
   const tab = props.activeTab;
   const target = tab.mongoEditTarget;
-  if (tab.mode !== "query" || activeEffectiveDatabaseType.value !== "mongodb" || !target || !activeResultConnectionId.value || !activeResultDatabase.value || !tab.result) return undefined;
-  if (!tab.result.columns.includes(target.idColumn)) return undefined;
+  const result = tab.result;
+  const connectionId = activeResultConnectionId.value;
+  const database = activeResultDatabase.value;
+  if (tab.mode !== "query" || activeEffectiveDatabaseType.value !== "mongodb" || !target || !connectionId || !database || !result) return undefined;
+  const collection = target.collection;
+  const idColumn = target.idColumn;
+  const location = captureMongoWriteLocation(connectionStore, connectionId, database, collection);
+  if (!location) return undefined;
+  const canonicalDocuments = result.mongo_copy_documents;
+  if (!result.columns.includes(idColumn) || canonicalDocuments?.length !== result.rows.length || canonicalDocuments.some((document) => !mongoQueryWriteDocument(document, location))) return undefined;
 
-  const editTarget = { idColumn: target.idColumn, documentAt: (rowIdx: number) => tab.result?.mongo_documents?.[rowIdx] };
-  function deleteIdForRow(id: unknown, rowIndex: number) {
-    const canonicalDocument = tab.result?.mongo_copy_documents?.[rowIndex] as Record<string, unknown> | undefined;
-    return serializeMongoDeleteId(id, canonicalDocument?._id);
-  }
-
-  const save: CustomSaveHandler["save"] = async (changes: MongoQueryGridChanges) => {
+  const prepare: NonNullable<CustomSaveHandler["prepare"]> = (changes: MongoQueryGridChanges) => {
     if (changes.newRows.length > 0) {
       throw new Error("MongoDB query result editing does not support inserting rows.");
     }
-    if (!changes.columns.includes(target.idColumn)) throw new Error("No _id column");
-    for (const operation of buildMongoQueryResultOperations(changes, editTarget)) {
-      if (operation.kind === "delete") {
-        await api.mongoDeleteDocument(activeResultConnectionId.value, activeResultDatabase.value, target.collection, deleteIdForRow(operation.id, operation.rowIndex));
-      } else {
-        await api.mongoUpdateDocument(activeResultConnectionId.value, activeResultDatabase.value, target.collection, serializeMongoDocumentId(operation.id), JSON.stringify(operation.update));
-      }
-    }
+    if (!changes.columns.includes(idColumn)) throw new Error("No _id column");
+    const sourceRows = result.rows;
+    const sourceGeneration = tab.resultViewGeneration;
+    const stillCurrent = () =>
+      props.activeTab === tab &&
+      tab.result === result &&
+      tab.resultViewGeneration === sourceGeneration &&
+      result.rows === sourceRows &&
+      result.mongo_copy_documents === canonicalDocuments &&
+      tab.mongoEditTarget?.collection === collection &&
+      tab.mongoEditTarget?.idColumn === idColumn &&
+      activeResultConnectionId.value === connectionId &&
+      activeResultDatabase.value === database &&
+      sameMongoWriteLocation(location, captureMongoWriteLocation(connectionStore, connectionId, database, collection));
+    return prepareMongoQueryResultWrite(
+      changes,
+      {
+        idColumn,
+        collection,
+        stillCurrent,
+        documentAt: (rowIndex) => mongoQueryWriteDocument(canonicalDocuments[rowIndex], location),
+        writeTokenAt: (rowIndex) => mongoQueryWriteSource(canonicalDocuments[rowIndex], location)?.token,
+      },
+      {
+        delete: (id, token) => api.mongoDeleteDocument(connectionId, database, collection, id, undefined, token),
+        update: (id, update, token) => api.mongoUpdateDocument(connectionId, database, collection, id, update, undefined, token),
+      },
+    );
   };
 
-  const preview: CustomSaveHandler["preview"] = async (changes: MongoQueryGridChanges) =>
-    buildMongoQueryResultOperations(changes, editTarget).map((operation) => formatMongoQueryResultOperationPreview(target.collection, operation, operation.kind === "delete" ? deleteIdForRow(operation.id, operation.rowIndex) : undefined));
+  const save: CustomSaveHandler["save"] = async (changes) => prepare(changes).save();
+  const preview: CustomSaveHandler["preview"] = async (changes) => prepare(changes).statements;
 
   const applySavedChanges: NonNullable<CustomSaveHandler["applySavedChanges"]> = ({ dirtyRows, columns }) => {
     const documents = tab.result?.mongo_documents;
@@ -1226,16 +1269,26 @@ const mongoQueryResultSaveHandler = computed<CustomSaveHandler | undefined>(() =
     const copyDocuments = tab.result!.mongo_copy_documents;
     if (copyDocuments) {
       if (tab.resultLocalSortOriginalMongoCopyDocuments) {
-        tab.resultLocalSortOriginalMongoCopyDocuments = applyMongoGridChangesToDocumentBaseline(tab.resultLocalSortOriginalMongoCopyDocuments, copyDocuments, dirtyRows, columns);
+        const baseline = tab.resultLocalSortOriginalMongoCopyDocuments;
+        const updatedBaseline = applyMongoGridChangesToDocumentBaseline(baseline, copyDocuments, dirtyRows, columns);
+        updatedBaseline.forEach((document, index) => {
+          const source = mongoQueryWriteSource(baseline[index], location);
+          if (document !== baseline[index] && source) registerMongoQueryWriteSource(document, source);
+        });
+        tab.resultLocalSortOriginalMongoCopyDocuments = updatedBaseline;
       }
       tab.result!.mongo_copy_documents = copyDocuments.map((document, rowIdx) => {
         const changes = dirtyRows.get(rowIdx);
-        return changes ? applyMongoGridChangesToDocument(document, changes, columns) : document;
+        if (!changes) return document;
+        const updated = applyMongoGridChangesToDocument(document, changes, columns);
+        const source = mongoQueryWriteSource(document, location);
+        if (source) registerMongoQueryWriteSource(updated, source);
+        return updated;
       });
     }
   };
 
-  return { save, preview, applySavedChanges, canInsert: false, canDelete: true, supportsInsert: false, readonlyColumns: [target.idColumn], targetLabel: target.collection };
+  return { save, prepare, preview, applySavedChanges, canInsert: false, canDelete: true, supportsInsert: false, readonlyColumns: [idColumn], targetLabel: collection };
 });
 const influxDbV1DeleteSaveHandler = computed<CustomSaveHandler | undefined>(() => {
   const tab = props.activeTab;
@@ -1466,10 +1519,19 @@ const objectSourceCompileErrors = computed(() => {
   const reported = props.activeTab.objectSourceCompileErrors;
   const source = props.activeTab.objectSource;
   if (!reported || !source || reported.name !== source.name || reported.objectType !== source.objectType) return null;
+  if (reported.editorRevision !== undefined && reported.editorRevision !== (props.activeTab.objectSourceEditorRevision ?? 0)) return null;
   return reported;
 });
-function revealCompileError(position: { line: number; column: number }) {
-  queryStore.revealEditorPosition(props.activeTab.id, position);
+function revealCompileError(position: { line: number; column: number; text?: string }) {
+  const tab = props.activeTab;
+  if (effectiveDatabaseTypeForConnection(props.activeConnection) === "oceanbase-oracle" && objectSourceCompileErrors.value?.editorRevision !== undefined) {
+    const offset = oracleDeclarationDiagnosticOffset(tab.sql, { line: position.line, position: position.column }, position.text ?? "");
+    if (offset === null) return;
+    const lines = tab.sql.slice(0, offset).split("\n");
+    queryStore.revealEditorPosition(tab.id, { line: lines.length, column: (lines[lines.length - 1]?.length ?? 0) + 1 });
+    return;
+  }
+  queryStore.revealEditorPosition(tab.id, position);
 }
 const objectSourceSaveLabel = computed(() => {
   const stage = props.activeTab.objectSourceSave?.stage;
@@ -1913,6 +1975,10 @@ function refreshQueryEditorCompletionCache(): boolean {
 }
 
 function reloadUnavailableDataTab() {
+  if (props.activeTab.resultEvicted) {
+    void queryStore.reloadEvictedTab(props.activeTab.id, { reexecuteOnMissing: true });
+    return;
+  }
   const { whereInput, orderBy } = restoredDataTabReloadFilters(props.activeTab);
   emit("reload", props.activeTab.id, undefined, undefined, whereInput, orderBy);
 }
@@ -1921,7 +1987,7 @@ watch(
   () => props.activeTab.id,
   () => {
     if (!settingsStore.editorSettings.autoReloadRestoredDataTabsOnOpen) return;
-    if (canReloadUnavailableDataTab(props.activeTab)) reloadUnavailableDataTab();
+    if (!props.activeTab.resultEvicted && canReloadUnavailableDataTab(props.activeTab)) reloadUnavailableDataTab();
   },
   { immediate: true },
 );
@@ -2122,9 +2188,15 @@ async function closeCurrentQueryResult() {
   emit("update:activeOutputView", props.activeTab.id, "result");
 }
 
+let resultRunSelectionRequest = 0;
 async function selectResultRun(runId: string) {
+  const tabId = props.activeTab.id;
+  const request = ++resultRunSelectionRequest;
+  const isCurrent = () => props.activeTab.id === tabId && resultRunSelectionRequest === request;
   if (runId !== props.activeTab.activeResultRunId) dispatchBeforeResultTabSwitch();
-  if (!(await queryStore.setActiveResultRun(props.activeTab.id, runId))) {
+  const selected = await queryStore.setActiveResultRun(tabId, runId, { allowMissing: true, isCurrent });
+  if (!isCurrent()) return false;
+  if (!selected) {
     toast(t("tabs.missingResultRun"), 4000);
     return false;
   }
@@ -2252,7 +2324,7 @@ function requestQueryEditorExecute() {
 }
 
 function requestQueryEditorExecuteAll() {
-  return queryEditorRef.value?.requestExecuteAll();
+  return queryEditorRef.value?.requestExecuteScript();
 }
 
 function captureQueryEditorExecutionSnapshot() {
@@ -2476,6 +2548,18 @@ defineExpose({
     </div>
     <!-- Query mode: editor + results -->
     <template v-if="activeTab.mode === 'query'">
+      <div v-if="activeTab.queryCreation" class="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+        <select
+          class="h-8 min-w-0 max-w-full rounded border bg-background px-2 text-sm"
+          :aria-label="t('common.database') + ' / Schema'"
+          :value="activeTab.queryCreation.selected ?? ''"
+          :disabled="activeTab.queryCreation.selected !== undefined || activeTab.isExecuting || activeTab.isExplaining || !!activeTab.txnSessionId || activeTab.autoCommitOpenTransaction"
+          @change="queryStore.selectObjectTemplateTarget(activeTab.id, Number(($event.target as HTMLSelectElement).value))"
+        >
+          <option value="" disabled>—</option>
+          <option v-for="(target, index) in activeTab.queryCreation.targets" :key="index" :value="index">{{ [target.catalog, target.database, target.schema].filter((part, index, parts) => part && (index === 0 || part !== parts[index - 1])).join(" · ") }}</option>
+        </select>
+      </div>
       <Splitpanes horizontal class="query-output-splitpanes flex-1 min-h-0 overflow-hidden" @resize="onResultsSplitResize" @resized="onResultsResized">
         <Pane v-if="!resultOnly" class="min-h-0" :size="editorPaneSize" :min-size="resultsPaneOpen ? 15 : 100">
           <div class="h-full flex flex-col relative">
@@ -2540,7 +2624,15 @@ defineExpose({
                 </Button>
               </div>
               <div v-else :class="showPackageMembers ? 'flex min-h-0 min-w-0 flex-1' : 'contents'">
-                <OraclePackageMembers v-if="showPackageMembers" :key="activeTab.id" :source="activeTab.sql" :can-execute-procedure="!!packageProcedureContext && !queryStore.isTabDirty(activeTab)" @navigate="queryEditorRef?.focusPackageMember($event)" @execute-procedure="openPackageProcedure" />
+                <OraclePackageMembers
+                  v-if="showPackageMembers"
+                  :key="activeTab.id"
+                  :source="activeTab.sql"
+                  :can-execute-procedure="!!packageProcedureContext && !queryStore.isTabDirty(activeTab)"
+                  @navigate="queryEditorRef?.focusPackageMember($event)"
+                  :can-execute-function="!!packageProcedureContext && !queryStore.isTabDirty(activeTab) && props.activeConnection?.driver_profile?.trim().toLowerCase() !== 'oci'"
+                  @execute-procedure="openPackageProcedure"
+                />
                 <ProcedureExecutionDialog
                   v-if="packageProcedureTarget"
                   v-model:open="packageProcedureOpen"
@@ -2554,6 +2646,9 @@ defineExpose({
                   @execute="openPackageProcedureSql($event, true)"
                 />
                 <QueryEditor
+                  :txn-session-id="activeTab.txnSessionId"
+                  :auto-commit="activeTab.autoCommit"
+                  :is-cancelling="activeTab.isCancelling"
                   ref="queryEditorRef"
                   class="relative z-0 flex-1"
                   :class="{ 'min-w-0': showPackageMembers }"
@@ -2594,7 +2689,7 @@ defineExpose({
                   :bookmark-document="activeTab.editorBookmarksDocument"
                   :reveal-request="activeTab.editorRevealRequest"
                   :force-word-wrap="activeTab.forceWordWrap"
-                  :read-only="!!activeTab.ddlViewer || (managedTypeSource && (!activeTab.typeSourceEditing || unfinishedTypeChange || verifiedTypeDeletion))"
+                  :read-only="activeTabTransferPending || !!activeTab.ddlViewer || (managedTypeSource && (!activeTab.typeSourceEditing || unfinishedTypeChange || verifiedTypeDeletion))"
                   :hide-execution-controls="!!activeTab.ddlViewer || managedTypeSource"
                   enable-explain-shortcut
                   :can-explain="!activeTab.isExecuting && !activeTab.isExplaining && hasExecutableSql"
@@ -2905,7 +3000,7 @@ defineExpose({
                     <DataGridFontFamilyControl />
                     <div class="flex items-center justify-between gap-3 px-3 py-1.5 text-xs">
                       <div class="min-w-0 flex items-center gap-2 font-medium">
-                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[11px] font-semibold text-muted-foreground">A</span>
+                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-px-11 font-semibold text-muted-foreground">A</span>
                         <span>{{ t("grid.tableFontSize") }}</span>
                       </div>
                       <div class="flex h-6 w-32 items-center rounded-md border bg-muted/40 p-0.5">
@@ -3154,29 +3249,7 @@ defineExpose({
                 @export-archive="exportResultArchive"
                 @open-result-view="openPluginResultView"
               >
-                <template v-if="activeOutputView === 'result' && redisResultViewMode === 'grid' && hasTabularResult && !activeElasticsearchJsonResponse && !showElasticsearchRawJson && dataGridRef">
-                  <DataGridExportMenu
-                    v-if="settingsStore.editorSettings.dataGridExportInToolbar"
-                    :items="dataGridRef.exportMenuItems"
-                    :warning="dataGridRef.exportWarning"
-                    :all-results-hint="dataGridRef.exportAllResultsHint"
-                    :label="t('grid.export')"
-                    :compact="standaloneResultToolbarCompact || hideToolbarLabels"
-                    :on-select="dataGridRef.selectExportMenuItem"
-                  />
-                  <Button
-                    v-if="settingsStore.editorSettings.dataGridLoadAllInToolbar && dataGridRef.loadAllToolbarState?.visible"
-                    variant="ghost"
-                    size="sm"
-                    class="h-5 shrink-0 gap-1 px-2 text-xs"
-                    :disabled="dataGridRef.loadAllToolbarState.disabled"
-                    :title="t('grid.loadAllAndGoToLastRow')"
-                    :aria-label="t('grid.loadAllAndGoToLastRow')"
-                    @click="dataGridRef.loadAllRowsAndGoToLast()"
-                  >
-                    <ChevronsDown class="h-3.5 w-3.5" /><span v-if="!standaloneResultToolbarCompact && !hideToolbarLabels">{{ t("grid.loadAllRows") }}</span>
-                  </Button>
-                </template>
+                <DataGridToolbarExportActions v-if="showResultGridExportActions && dataGridRef" :grid="dataGridRef" :compact="standaloneResultToolbarCompact || hideToolbarLabels" />
               </QueryResultToolbarActions>
             </div>
 
@@ -3276,8 +3349,8 @@ defineExpose({
                       />
                       <div class="pointer-events-none relative z-[1] font-mono text-muted-foreground">#{{ item.statementIndex + 1 }}</div>
                       <div class="relative z-[1] min-w-0 cursor-pointer" @click="previewExecutionSummaryItem(item)" @dblclick="locateExecutionSummaryError(item)">
-                        <div class="truncate font-mono text-[11px] text-foreground">{{ item.sql || t("executionSummary.noSql") }}</div>
-                        <div v-if="item.error" class="mt-0.5 flex min-w-0 items-center gap-1 text-[11px] text-destructive">
+                        <div class="truncate font-mono text-px-11 text-foreground">{{ item.sql || t("executionSummary.noSql") }}</div>
+                        <div v-if="item.error" class="mt-0.5 flex min-w-0 items-center gap-1 text-px-11 text-destructive">
                           <span v-if="item.errorPosition" class="shrink-0 rounded border border-destructive/30 bg-destructive/5 px-1 tabular-nums">{{ t("executionSummary.lineColumn", { line: item.errorPosition.line, column: item.errorPosition.column }) }}</span>
                           <span data-native-clipboard class="min-w-0 flex-1 cursor-text select-text truncate" :title="item.error" @mousedown.stop @click.stop @dblclick.stop>{{ item.error }}</span>
                           <LightTooltip v-if="item.errorPosition" :text="t('editor.locateError', { line: item.errorPosition.line, column: item.errorPosition.column })" side="bottom" :delay="0" :close-delay="0" nowrap>
@@ -3300,7 +3373,7 @@ defineExpose({
                       </div>
                       <div class="pointer-events-none relative z-[1]">
                         <span
-                          class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px]"
+                          class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-px-10"
                           :class="{
                             'border-primary/35 bg-primary/10 text-primary': item.status === 'running',
                             'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300': item.status === 'success',
@@ -3321,7 +3394,7 @@ defineExpose({
                     </div>
                   </DynamicScrollerItem>
                 </DynamicScroller>
-                <div class="shrink-0 px-3 py-2 text-[11px] text-muted-foreground">{{ t("executionSummary.navigationHint") }}</div>
+                <div class="shrink-0 px-3 py-2 text-px-11 text-muted-foreground">{{ t("executionSummary.navigationHint") }}</div>
               </div>
             </div>
 
@@ -3356,7 +3429,7 @@ defineExpose({
                 :page-sql="activeTab.resultPageSql"
                 :loading="activeResultIsLoading"
                 :busy-started-at="activeTab.isExecuting ? activeTab.queryExecutionStartedAt : undefined"
-                :editable="!hasNeo4jNodes && (!!activeTab.queryAnalysis || !!mongoQueryResultSaveHandler)"
+                :editable="!activeTabTransferPending && !hasNeo4jNodes && (activeEffectiveDatabaseType === 'mongodb' ? !!mongoQueryResultSaveHandler : !!activeTab.queryAnalysis)"
                 :source-columns="hasNeo4jNodes ? undefined : activeTab.querySourceColumns"
                 :joined-write-targets="hasNeo4jNodes ? undefined : activeTab.queryWriteTargets"
                 :query-multi-source="(activeTab.queryWriteTargets?.length ?? 0) > 1"
@@ -3366,14 +3439,15 @@ defineExpose({
                 :result-column-type-labels="hasNeo4jNodes ? undefined : activeTab.resultColumnTypeLabels"
                 :query-display-source-columns="hasNeo4jNodes ? undefined : activeTab.queryDisplaySourceColumns"
                 :custom-save-handler="mongoQueryResultSaveHandler"
-                :mongo-update-target="mongoQueryResultSaveHandler && activeTab.result.mongo_copy_documents?.length === activeTab.result.rows.length ? activeTab.mongoEditTarget : undefined"
+                :mongo-update-target="mongoQueryResultSaveHandler ? activeTab.mongoEditTarget : undefined"
                 :query-editability-reason="activeTab.queryEditabilityReason"
                 :manual-transaction-session-id="activeTab.txnSessionId"
-                :ensure-manual-transaction-session="activeTab.autoCommit === false ? () => queryStore.ensureManualTransactionSession(activeTab.id, activeResultDatabase, activeResultSchema) : undefined"
+                :ensure-manual-transaction-session="activeTab.autoCommit === false ? () => queryStore.ensureActiveResultManualTransactionSession(activeTab.id) : undefined"
                 :on-manual-transaction-mutation="() => queryStore.markManualTransactionDirty(activeTab.id)"
                 :allow-insert-rows="activeTab.queryAnalysis?.allowInsert ?? activeTab.queryAnalysis?.allowInsertDelete !== false"
                 :allow-delete-rows="activeTab.queryAnalysis?.allowDelete ?? activeTab.queryAnalysis?.allowInsertDelete !== false"
                 context="results"
+                :export-actions-toolbar="showResultGridExportActions ? (showStandaloneResultToolbar ? 'header' : 'grid') : undefined"
                 :reveal-column-request="activeTab.gridRevealColumnRequest"
                 :auto-transpose-single-row="settingsStore.editorSettings.dataGridAutoTransposeSingleRow"
                 :result-transpose-enabled="activeTab.uiState?.resultTransposeEnabled"
@@ -3484,29 +3558,7 @@ defineExpose({
                     @export-archive="exportResultArchive"
                     @open-result-view="openPluginResultView"
                   >
-                    <template v-if="activeOutputView === 'result' && redisResultViewMode === 'grid' && hasTabularResult && !activeElasticsearchJsonResponse && !showElasticsearchRawJson && dataGridRef">
-                      <DataGridExportMenu
-                        v-if="settingsStore.editorSettings.dataGridExportInToolbar"
-                        :items="dataGridRef.exportMenuItems"
-                        :warning="dataGridRef.exportWarning"
-                        :all-results-hint="dataGridRef.exportAllResultsHint"
-                        :label="t('grid.export')"
-                        :compact="compact"
-                        :on-select="dataGridRef.selectExportMenuItem"
-                      />
-                      <Button
-                        v-if="settingsStore.editorSettings.dataGridLoadAllInToolbar && dataGridRef.loadAllToolbarState?.visible"
-                        variant="ghost"
-                        size="sm"
-                        class="h-5 shrink-0 gap-1 px-2 text-xs"
-                        :disabled="dataGridRef.loadAllToolbarState.disabled"
-                        :title="t('grid.loadAllAndGoToLastRow')"
-                        :aria-label="t('grid.loadAllAndGoToLastRow')"
-                        @click="dataGridRef.loadAllRowsAndGoToLast()"
-                      >
-                        <ChevronsDown class="h-3.5 w-3.5" /><span v-if="!compact">{{ t("grid.loadAllRows") }}</span>
-                      </Button>
-                    </template>
+                    <DataGridToolbarExportActions v-if="!showStandaloneResultToolbar && showResultGridExportActions && dataGridRef" :grid="dataGridRef" :compact="compact" />
                   </QueryResultToolbarActions>
                 </template>
                 <template v-if="activeTab.result && isQueryExecutionErrorResult(activeTab.result)" #error-actions="{ errorMessage }">
@@ -3533,8 +3585,13 @@ defineExpose({
                 @cancel="emit('cancel', activeTab.id)"
               />
               <div v-else-if="activeTab.resultEvicted && activeTab.resultCacheState === 'missing'" class="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-                <div>{{ t("grid.cachedResultUnavailable") }}</div>
-                <Button v-if="(activeTab.lastExecutedSql ?? activeTab.sql)?.trim()" variant="secondary" size="sm" @click="queryStore.reloadEvictedTab(activeTab.id, { reexecuteOnMissing: true })">
+                <div>{{ t(activeTab.resultSqlUnavailable ? "grid.originalQueryUnavailable" : "grid.cachedResultUnavailable") }}</div>
+                <Button
+                  v-if="!activeTab.resultSqlUnavailable && (activeTab.activeResultRunId || activeTab.resultSqlRecovery || (activeTab.resultExecutedSql ?? activeTab.lastExecutedSql ?? activeTab.sql)?.trim())"
+                  variant="secondary"
+                  size="sm"
+                  @click="queryStore.reloadEvictedTab(activeTab.id, { reexecuteOnMissing: true })"
+                >
                   {{ t("grid.reexecuteQuery") }}
                 </Button>
               </div>
@@ -3556,7 +3613,7 @@ defineExpose({
                capped so a long connection name can never eat half the row;
                the table name gets the remaining room and is the only filled
                segment, which keeps the hierarchy obvious at a glance. -->
-          <div class="flex min-w-[18rem] flex-1 items-center gap-1 overflow-hidden">
+          <div class="flex flex-1 items-center gap-1 overflow-hidden" :class="dataToolbarTier < 3 ? 'min-w-[18rem]' : 'min-w-0'">
             <button
               v-if="activeConnection?.name?.trim()"
               type="button"
@@ -3590,6 +3647,7 @@ defineExpose({
             </span>
             <span v-if="showDataColumnsChip && activeDataTabTableMeta" class="shrink-0 whitespace-nowrap text-muted-foreground tabular-nums">{{ activeDataTabTableMeta.columns.length }} {{ t("tree.columns") }}</span>
           </div>
+          <DataGridToolbarExportActions v-if="activeTab.result && dataGridRef" :grid="dataGridRef" :compact="dataToolbarCompact || hideToolbarLabels" />
           <LightTooltip v-if="dataGridRef?.canOpenTableStructureEditor" :text="t('contextMenu.editStructure')" side="bottom" nowrap>
             <Button data-edit-table-structure variant="ghost" size="sm" class="h-5 text-xs px-1.5 shrink-0" :aria-label="t('contextMenu.editStructure')" @click="dataGridRef?.openTableStructureEditor('columns')">
               <PencilRuler class="h-3.5 w-3.5" />
@@ -3716,7 +3774,7 @@ defineExpose({
               <DataGridFontFamilyControl />
               <div class="flex items-center justify-between gap-3 px-3 py-1.5 text-xs">
                 <div class="min-w-0 flex items-center gap-2 font-medium">
-                  <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[11px] font-semibold text-muted-foreground">A</span>
+                  <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-px-11 font-semibold text-muted-foreground">A</span>
                   <span>{{ t("grid.tableFontSize") }}</span>
                 </div>
                 <div class="flex h-6 w-32 items-center rounded-md border bg-muted/40 p-0.5">
@@ -3940,10 +3998,11 @@ defineExpose({
           :page-sql="activeTab.resultPageSql || activeTab.sql"
           :loading="activeTab.isExecuting"
           :busy-started-at="activeTab.isExecuting ? activeTab.queryExecutionStartedAt : undefined"
-          :editable="!activeTab.tableMetaPending && (isTableDataEditable(activeEffectiveDatabaseType, activeDataTabTableMeta?.primaryKeys ?? [], activeDataTabTableMeta?.tableType) || !!influxDbV1DeleteSaveHandler)"
+          :editable="!activeTabTransferPending && !activeTab.tableMetaPending && (isTableDataEditable(activeEffectiveDatabaseType, activeDataTabTableMeta?.primaryKeys ?? [], activeDataTabTableMeta?.tableType) || !!influxDbV1DeleteSaveHandler)"
           :custom-save-handler="influxDbV1DeleteSaveHandler"
           :tab-id="activeTab.id"
           context="table-data"
+          :export-actions-toolbar="dataGridRef ? 'header' : undefined"
           @view-sql="viewTableSql"
           :initial-where-input="activeTab.whereInput"
           :database-type="activeEffectiveDatabaseType"
@@ -4006,7 +4065,7 @@ defineExpose({
           <div>{{ t("grid.dataUnavailable") }}</div>
           <div class="text-xs text-muted-foreground/70 inline-flex items-center gap-1">
             <span>{{ t("grid.dataUnavailableHintPrefix") }}</span>
-            <kbd v-for="key in modRKeys" :key="key" class="min-w-5 rounded border border-border/60 bg-muted/50 px-1.5 py-0.5 text-center font-mono text-[12px] leading-none text-muted-foreground shadow-xs">{{ key }}</kbd>
+            <kbd v-for="key in modRKeys" :key="key" class="min-w-5 rounded border border-border/60 bg-muted/50 px-1.5 py-0.5 text-center font-mono text-px-12 leading-none text-muted-foreground shadow-xs">{{ key }}</kbd>
             <span>{{ t("grid.dataUnavailableHintSuffix") }}</span>
             <HelpTooltip :label="t('settings.autoReloadRestoredDataTabsOnOpen')">
               {{ t("grid.dataUnavailableAutoReloadHint", { setting: t("settings.autoReloadRestoredDataTabsOnOpen"), section: t("settings.navigationTab") }) }}
@@ -4262,8 +4321,21 @@ defineExpose({
 
     <!-- Structure mode: table structure editor -->
     <template v-else-if="activeTab.mode === 'structure'">
-      <div class="flex-1 min-h-0">
+      <div class="flex flex-1 min-h-0 flex-col">
+        <div v-if="activeTab.structureCreationTargets && !activeTab.structureTableName" class="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+          <select
+            class="h-8 min-w-0 max-w-full rounded border bg-background px-2 text-sm"
+            :aria-label="t('common.database') + ' / Schema'"
+            :value="activeTab.structureCreationTargetIndex ?? ''"
+            :disabled="tableStructureEditorRef?.saving"
+            @change="!tableStructureEditorRef?.saving && queryStore.selectTableCreationTarget(activeTab.id, Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option value="" disabled>—</option>
+            <option v-for="(target, index) in activeTab.structureCreationTargets" :key="index" :value="index">{{ [target.catalog, target.database, target.schema].filter((part, index, parts) => part && (index === 0 || part !== parts[index - 1])).join(" · ") }}</option>
+          </select>
+        </div>
         <TableStructureEditor
+          v-if="!activeTab.structureCreationTargets || activeTab.structureCreationTargetIndex !== undefined"
           ref="tableStructureEditorRef"
           :key="`${activeTab.id}-${activeTab.structureTableName || 'new'}`"
           :connection-id="activeTab.connectionId"
@@ -4289,6 +4361,10 @@ defineExpose({
 
     <template v-else-if="activeTab.mode === 'pl-debug'">
       <PlDebugPanel :key="activeTab.id" class="min-h-0 flex-1" />
+    </template>
+
+    <template v-else-if="activeTab.mode === 'pl-routine' && activeTab.routineExecutionTarget">
+      <RoutineExecutionPanel :key="activeTab.id" :tab-id="activeTab.id" :target="activeTab.routineExecutionTarget" />
     </template>
 
     <template v-else-if="activeTab.mode === 'users' && activeConnection">
@@ -4347,7 +4423,18 @@ defineExpose({
       <DamengJobAdmin :key="activeTab.id" :connection="activeConnection" :initial-selection="activeTab.nativeJobAdmin" />
     </template>
     <template v-else-if="activeTab.mode === 'database-jobs' && activeConnection">
-      <DatabaseJobAdmin :key="activeTab.id" :connection="activeConnection" :initial-selection="activeTab.nativeJobAdmin" />
+      <DatabaseJobAdmin
+        :key="activeTab.id"
+        :connection="activeConnection"
+        :creation-targets="activeTab.nativeJobCreationTargets"
+        :initial-selection="activeTab.nativeJobAdmin"
+        :page-scope="activeTab.nativeJobPage"
+        :database="activeTab.database"
+        :workspace="queryStore.nativeJobWorkspaceForTab(activeTab.id)"
+        :create-request="activeTab.nativeJobCreateRequest"
+        @update:selection="activeTab.nativeJobAdmin = $event"
+        @create-request-consumed="activeTab.nativeJobCreateRequest = undefined"
+      />
     </template>
 
     <template v-else-if="activeTab.mode === 'dameng-users' && activeConnection">
