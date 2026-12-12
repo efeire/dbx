@@ -800,7 +800,9 @@ mod tests {
             .manage(state.clone())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        super::disconnect_db(app.state::<Arc<AppState>>(), config.id.clone(), None, None, None, None, None).await.unwrap();
+        super::disconnect_db(app.state::<Arc<AppState>>(), config.id.clone(), None, None, None, None, None)
+            .await
+            .unwrap();
         assert!(super::session_credential_status(app.state::<Arc<AppState>>(), config.id.clone()).await.unwrap());
         super::forget_session_credential(app.state::<Arc<AppState>>(), config.id.clone()).await.unwrap();
         assert!(!state.session_credentials.has("", &config.id));

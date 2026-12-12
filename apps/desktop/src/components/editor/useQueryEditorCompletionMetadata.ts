@@ -17,6 +17,7 @@ import { usesLocalOnlyEditorCompletionMetadata, usesOnDemandOnlyEditorColumnMeta
 import * as api from "@/lib/backend/api";
 import { isSqlVirtualTableReference } from "@/lib/sql/semantic/diagnostics";
 import type { SqlCompletionColumn, SqlCompletionForeignKey, SqlCompletionObject, SqlCompletionReferencedTable, SqlCompletionTable } from "@/lib/sql/sqlCompletion";
+import type { SqlParameterOptions } from "@/lib/sql/sqlParameters";
 import type { DatabaseType, SqlTableReference } from "@/types/database";
 import type { ShallowRef } from "vue";
 import type { EditorView } from "@codemirror/view";
@@ -35,6 +36,7 @@ interface QueryEditorCompletionMetadataOptions {
   connectionStore: ReturnType<typeof useConnectionStore>;
   sqlBehaviorDialect: () => QueryEditorProps["dialect"];
   syntaxDialect?: () => QueryEditorProps["syntaxDialect"];
+  parameterOptions?: () => SqlParameterOptions | undefined;
   remoteLatencyBudgetMs: number;
   maxCompletionTables: number;
   onDemandMinPrefix: number;
@@ -107,11 +109,21 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
   const loadedColumnsByTable = new Set<string>();
   const completionAnalysisWorker = createSqlCompletionAnalysisWorker();
 
+  function currentParameterOptions(): SqlParameterOptions | undefined {
+    return options.parameterOptions?.();
+  }
+
+  function parameterOptionsCacheKey(parameterOptions?: SqlParameterOptions): string {
+    return parameterOptions?.enabledSyntaxes ? parameterOptions.enabledSyntaxes.join(",") : "";
+  }
+
   function sqlCompletionDialectOptions() {
+    const parameterOptions = currentParameterOptions();
     return {
       databaseType: props.databaseType,
       dialect: sqlBehaviorDialect(),
       editorState: view.value?.state,
+      ...(parameterOptions ? { parameterOptions } : {}),
     };
   }
 
@@ -121,13 +133,24 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
     position: number;
     databaseType: DatabaseType | undefined;
     dialect: string | undefined;
+    parameterKey: string;
     context: ReturnType<typeof getSqlCompletionContext>;
   } | null = null;
 
   function getEditorSqlCompletionContext(sql: string, position: number, editorState = view.value?.state): ReturnType<typeof getSqlCompletionContext> {
     const dialect = sqlBehaviorDialect();
     const doc = editorState?.doc;
-    if (doc && editorCompletionContextCache?.doc === doc && editorCompletionContextCache.editorState === editorState && editorCompletionContextCache.position === position && editorCompletionContextCache.databaseType === props.databaseType && editorCompletionContextCache.dialect === dialect) {
+    const parameterOptions = currentParameterOptions();
+    const parameterKey = parameterOptionsCacheKey(parameterOptions);
+    if (
+      doc &&
+      editorCompletionContextCache?.doc === doc &&
+      editorCompletionContextCache.editorState === editorState &&
+      editorCompletionContextCache.position === position &&
+      editorCompletionContextCache.databaseType === props.databaseType &&
+      editorCompletionContextCache.dialect === dialect &&
+      editorCompletionContextCache.parameterKey === parameterKey
+    ) {
       return editorCompletionContextCache.context;
     }
 
@@ -135,6 +158,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
       databaseType: props.databaseType,
       dialect,
       editorState,
+      ...(parameterOptions ? { parameterOptions } : {}),
     });
     if (doc) {
       editorCompletionContextCache = {
@@ -143,6 +167,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
         position,
         databaseType: props.databaseType,
         dialect,
+        parameterKey,
         context,
       };
     }
@@ -157,6 +182,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
     dialect: QueryEditorProps["dialect"];
     driverProfile: string | undefined;
     syntaxDialect: QueryEditorProps["syntaxDialect"];
+    parameterKey: string;
     result: Promise<SqlCompletionAnalysisResult | null>;
   } | null = null;
 
@@ -165,6 +191,8 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
     const doc = editorState?.doc;
     const driverProfile = props.connectionId ? connectionStore.getConfig(props.connectionId)?.driver_profile : undefined;
     const syntaxDialect = options.syntaxDialect?.() ?? props.syntaxDialect;
+    const parameterOptions = currentParameterOptions();
+    const parameterKey = parameterOptionsCacheKey(parameterOptions);
     if (
       doc &&
       editorCompletionAnalysisCache?.doc === doc &&
@@ -173,7 +201,8 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
       editorCompletionAnalysisCache.databaseType === props.databaseType &&
       editorCompletionAnalysisCache.dialect === dialect &&
       editorCompletionAnalysisCache.driverProfile === driverProfile &&
-      editorCompletionAnalysisCache.syntaxDialect === syntaxDialect
+      editorCompletionAnalysisCache.syntaxDialect === syntaxDialect &&
+      editorCompletionAnalysisCache.parameterKey === parameterKey
     ) {
       return editorCompletionAnalysisCache.result;
     }
@@ -186,6 +215,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
       semanticCompletionEnabled: SEMANTIC_SQL_COMPLETION_ENABLED,
       syntaxDialect,
       driverProfile,
+      ...(parameterOptions ? { parameterOptions } : {}),
     };
     const result = editorState && shouldUseQueryEditorLargeDocumentModeForSize(editorState.doc.length, editorState.doc.lines) ? completionAnalysisWorker.analyze(request, editorState) : Promise.resolve(analyzeSqlCompletion(request, editorState));
     if (doc && editorState) {
@@ -197,6 +227,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
         dialect,
         driverProfile,
         syntaxDialect,
+        parameterKey,
         result,
       };
     }
@@ -217,6 +248,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
     position: number;
     databaseType: DatabaseType | undefined;
     dialect: string | undefined;
+    parameterKey: string;
     model: SqlSemanticModel;
   } | null = null;
 
@@ -224,13 +256,24 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
     if (!SEMANTIC_SQL_COMPLETION_ENABLED) return null;
     const dialect = sqlBehaviorDialect();
     const doc = editorState?.doc;
-    if (doc && editorSemanticModelCache?.doc === doc && editorSemanticModelCache.editorState === editorState && editorSemanticModelCache.position === position && editorSemanticModelCache.databaseType === props.databaseType && editorSemanticModelCache.dialect === dialect) {
+    const parameterOptions = currentParameterOptions();
+    const parameterKey = parameterOptionsCacheKey(parameterOptions);
+    if (
+      doc &&
+      editorSemanticModelCache?.doc === doc &&
+      editorSemanticModelCache.editorState === editorState &&
+      editorSemanticModelCache.position === position &&
+      editorSemanticModelCache.databaseType === props.databaseType &&
+      editorSemanticModelCache.dialect === dialect &&
+      editorSemanticModelCache.parameterKey === parameterKey
+    ) {
       return editorSemanticModelCache.model;
     }
     const model = buildSqlSemanticModel(sql, position, {
       databaseType: props.databaseType,
       dialect,
       editorState,
+      ...(parameterOptions ? { parameterOptions } : {}),
     });
     if (doc) {
       editorSemanticModelCache = {
@@ -239,6 +282,7 @@ export function useQueryEditorCompletionMetadata(options: QueryEditorCompletionM
         position,
         databaseType: props.databaseType,
         dialect,
+        parameterKey,
         model,
       };
     }

@@ -35,13 +35,18 @@ test("only a rate-limited public Central resolution can switch once", () => {
     const root = mkdtempSync(join(tmpdir(), "dbx-jdbc-source-test-"));
     try {
       writeFileSync(join(root, "plugin.zip"), "fixture");
-      writeFileSync(join(root, "resolve"), `
+      writeFileSync(
+        join(root, "resolve"),
+        `
 const repo = process.argv[process.argv.indexOf("--repo") + 1];
 require("node:fs").appendFileSync("requests", repo + "\\n");
 console.error(JSON.stringify({ error: ${JSON.stringify(error)} }));
-process.exit(1);`);
+process.exit(1);`,
+      );
       const result = spawnSync(process.execPath, [BUILDER, "release", "plugin.zip", process.execPath], {
-        cwd: root, encoding: "utf8", env: { ...process.env, DBX_OFFLINE_JDBC_MAVEN_REPOSITORY: repository, DBX_OFFLINE_JDBC_MAVEN_CACHE: join(root, "cache") },
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, DBX_OFFLINE_JDBC_MAVEN_REPOSITORY: repository, DBX_OFFLINE_JDBC_MAVEN_CACHE: join(root, "cache") },
       });
       assert.equal(result.status, 1);
       assert.ok(result.stderr.includes(error));
@@ -120,7 +125,10 @@ process.stdout.write(JSON.stringify({ ...bundles[coordinate], repositories: [rep
       env: { ...process.env, DBX_OFFLINE_JDBC_MAVEN_REPOSITORY: CENTRAL, DBX_OFFLINE_JDBC_MAVEN_CACHE: join(root, "cache") },
     });
     const coordinates = flattenBundles(testManifest).map((bundle) => bundle.coordinate);
-    const requests = readFileSync(join(root, "requests"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const requests = readFileSync(join(root, "requests"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
     assert.deepEqual(requests, [[coordinates[0], CENTRAL], ...coordinates.map((coordinate) => [coordinate, MIRROR])]);
 
     const payloadDir = join(releaseDir, "offline-jdbc/jdbc");
@@ -149,7 +157,9 @@ process.stdout.write(JSON.stringify({ ...bundles[coordinate], repositories: [rep
     flattenBundles(testManifest)[0].artifact.sha256 = "0".repeat(64);
     writeFileSync(testManifestPath, JSON.stringify(testManifest));
     const rejected = spawnSync(process.execPath, [BUILDER, releaseDir, pluginZip, process.execPath, testManifestPath], {
-      cwd: root, encoding: "utf8", env: { ...process.env, DBX_OFFLINE_JDBC_MAVEN_REPOSITORY: CENTRAL, DBX_OFFLINE_JDBC_MAVEN_CACHE: join(root, "cache") },
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, DBX_OFFLINE_JDBC_MAVEN_REPOSITORY: CENTRAL, DBX_OFFLINE_JDBC_MAVEN_CACHE: join(root, "cache") },
     });
     assert.equal(rejected.status, 1);
     assert.match(rejected.stderr, /checksum is not approved/);

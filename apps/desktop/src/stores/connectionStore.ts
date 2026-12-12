@@ -222,6 +222,7 @@ import { hasTreeNodeDatabaseContext, normalizeCataloglessDatabaseNodes, treeNode
 import { decodeSchemaTreeCache, decodeTableSearchIndexManifest, encodeSchemaTreeCache, encodeTableSearchIndexManifest, SCHEMA_TREE_CACHE_TTL_MS, type TableSearchIndexManifestEntry } from "@/lib/metadata/schemaTreeCache";
 import { invalidateQuickOpenMetadataCache, quickOpenMetadataCacheKey } from "@/lib/quickOpen/quickOpenMetadataCache";
 import { sortSidebarTreeChildrenByNameKeepingTableVGroups, sortSidebarTreeChildrenForParent } from "@/lib/sidebar/sidebarNodeOrdering";
+import { supportsMysqlTablePartitions } from "@/lib/database/mysqlBrowserLoading";
 import { getTableMetadataCapabilities } from "@/lib/table/tableMetadataCapabilities";
 import { getTableStructureCapabilities } from "@/lib/table/tableStructureCapabilities";
 import { mergeRedisCommandDocumentation, parseRedisCommandCatalog, parseRedisCommandDocumentation, type RedisCommandDocumentation } from "@/lib/redis/redisCommandDocs";
@@ -1676,6 +1677,9 @@ export const useConnectionStore = defineStore("connection", () => {
     const databaseType = effectiveDatabaseTypeForConnection(initial);
     const systemNames = new Set(names.filter((name) => (oracleMaintainedSchemas ? oracleMaintainedSchemas.has(name) : isSystemSchemaName(databaseType, name))));
     if (needsPersistentSchemaMigration(getConfig(connectionId), database)) {
+      // A pending browser timeout receipt may replace the saved revision.
+      // Recheck the target after it settles, before writing the migration.
+      if (!isDesktop) await browserTimeoutRefreshQueue;
       await runConnectionConfigWrite(connectionId, async () => {
         if (!isCurrent()) throw new Error(SUPERSEDED_CONNECTION_ATTEMPT_MESSAGE);
         const current = getConfig(connectionId)!;
@@ -11174,9 +11178,7 @@ export const useConnectionStore = defineStore("connection", () => {
           }
         }
         const supportsLegacyPartitionGroups = supportsXuguChildMetadata || effectiveDbType === "oceanbase-oracle";
-        const mysqlProfile = config?.driver_profile?.trim().toLowerCase();
-        const supportsMysqlPartitions = config?.db_type === "mysql" && (!mysqlProfile || mysqlProfile === "mysql") && !usesProxyLogicalTables(config.database_info);
-        if (supportsLegacyPartitionGroups || supportsMysqlPartitions) {
+        if (supportsLegacyPartitionGroups || supportsMysqlTablePartitions(config)) {
           children.push({
             id: `${parentId}:__table-partitions`,
             label: "tree.partitions",

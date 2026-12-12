@@ -253,7 +253,7 @@ describe("remembering a successful Oracle connection test", () => {
     expect(store.updateConnection).not.toHaveBeenCalled();
 
     buttonByText("Save")!.click();
-    await vi.waitFor(() => expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ oracle_connection_type: "descriptor_sid", connection_string: undefined }), { oracleModeChanged: true }));
+    await vi.waitFor(() => expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ oracle_connection_type: "descriptor_sid", connection_string: undefined }), expect.objectContaining({ oracleModeChanged: true, expectedFingerprint: expect.any(String) })));
   });
 
   it("keeps a manual mode change made while the old test was running", async () => {
@@ -269,6 +269,6 @@ describe("remembering a successful Oracle connection test", () => {
     expect(buttonByText("SID")?.getAttribute("aria-pressed")).toBe("true");
     expect(document.body.textContent).not.toContain("(DESCRIPTION=…(SERVICE_NAME=…))");
     buttonByText("Save")!.click();
-    await vi.waitFor(() => expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ oracle_connection_type: "sid" }), { oracleModeChanged: true }));
+    await vi.waitFor(() => expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ oracle_connection_type: "sid" }), expect.objectContaining({ oracleModeChanged: true, expectedFingerprint: expect.any(String) })));
   });
 });

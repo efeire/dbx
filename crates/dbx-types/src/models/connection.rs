@@ -965,11 +965,25 @@ pub struct ConnectionResponse {
 impl ConnectionResponse {
     pub fn from_config(config: ConnectionConfig) -> Self {
         let jdbc_dialect = jdbc_dialect_hint(&config);
-        Self { config, jdbc_dialect, postgres_schema_rename_proof: None, edit_revision: None, password_retirement_proof: None, timeout_inheritance: None }
+        Self {
+            config,
+            jdbc_dialect,
+            postgres_schema_rename_proof: None,
+            edit_revision: None,
+            password_retirement_proof: None,
+            timeout_inheritance: None,
+        }
     }
 
     pub fn with_jdbc_dialect(config: ConnectionConfig, jdbc_dialect: Option<JdbcDialectHint>) -> Self {
-        Self { config, jdbc_dialect, postgres_schema_rename_proof: None, edit_revision: None, password_retirement_proof: None, timeout_inheritance: None }
+        Self {
+            config,
+            jdbc_dialect,
+            postgres_schema_rename_proof: None,
+            edit_revision: None,
+            password_retirement_proof: None,
+            timeout_inheritance: None,
+        }
     }
 
     pub fn with_edit_version(mut self, revision: String, inheritance: Option<ConnectionTimeoutInheritance>) -> Self {

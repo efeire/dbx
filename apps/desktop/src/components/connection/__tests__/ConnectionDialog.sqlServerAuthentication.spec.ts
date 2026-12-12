@@ -238,7 +238,7 @@ describe("native SQL Server encryption", () => {
 
     buttonByText("Save")!.click();
     await settle();
-    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver", url_params: url_params + ";encrypt=true" }));
+    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver", url_params: url_params + ";encrypt=true" }), expect.objectContaining({ expectedFingerprint: expect.any(String) }));
   });
 
   it("keeps an explicit not-required choice on the native driver", async () => {
@@ -250,7 +250,7 @@ describe("native SQL Server encryption", () => {
     expect(buttonByText("Legacy")?.disabled).toBe(false);
     buttonByText("Save")!.click();
     await settle();
-    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver", url_params: "encrypt=false" }));
+    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver", url_params: "encrypt=false" }), expect.objectContaining({ expectedFingerprint: expect.any(String) }));
   });
 
   it("keeps conflicting native aliases visible and blocks submission until corrected", async () => {
@@ -269,7 +269,7 @@ describe("native SQL Server encryption", () => {
     expect(document.querySelector("#sqlserver-encryption")).toBeNull();
     buttonByText("Save")!.click();
     await settle();
-    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver-legacy", url_params: "ssl=require;encrypt=strict" }));
+    expect(store.updateConnection).toHaveBeenCalledWith(expect.objectContaining({ driver_profile: "sqlserver-legacy", url_params: "ssl=require;encrypt=strict" }), expect.objectContaining({ expectedFingerprint: expect.any(String) }));
   });
 });
 

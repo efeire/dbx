@@ -59,6 +59,12 @@ use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary};
 mod credential_reset;
 pub use credential_reset::{CredentialResetFailure, CredentialResetPreparation, CredentialResetReport};
 
+#[path = "mcp_connection_update.rs"]
+mod mcp_connection_update;
+pub use mcp_connection_update::{
+    McpConnectionCredentialTarget, McpConnectionCredentialUpdate, McpCredentialUpdateAttempt,
+    McpCredentialUpdateOutcome, McpSkippedConnectionSummary, McpUpdateConnectionsResult, McpUpdatedConnectionSummary,
+};
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostgresSchemaRenameEndpoint {
@@ -9001,7 +9007,8 @@ impl Storage {
             }
             let key = if database == "_" { "" } else { database.as_str() };
             let settings = connection_edits::read_editor_settings(&tx)?;
-            let raw = connection_edits::load_row(&tx, &connection_id)?.ok_or_else(|| CONNECTION_EDIT_CONFLICT.to_owned())?;
+            let raw =
+                connection_edits::load_row(&tx, &connection_id)?.ok_or_else(|| CONNECTION_EDIT_CONFLICT.to_owned())?;
             let previous = connection_edits::edit_version(&tx, &settings, &connection_id, &raw)?;
             let mut preferences = PostgresSchemaRenamePreferences {
                 previous_edit_revision: Some(previous.revision.clone()),

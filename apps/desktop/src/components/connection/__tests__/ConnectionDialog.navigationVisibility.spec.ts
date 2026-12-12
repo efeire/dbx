@@ -632,25 +632,14 @@ describe("connection form navigation visibility persistence", () => {
     expect(fixture.store.addConnection).toHaveBeenCalledWith(expect.objectContaining({ password: "typed-password", save_password: false }), null);
     await vi.waitFor(() => expect(fixture.store.connect).toHaveBeenCalledWith(expect.objectContaining({ password: "typed-password", save_password: false })));
   });
-  it("does not submit an obsolete stored target after waiting for global timeout persistence", async () => {
+  it("does not persist global timeouts or submit an obsolete target when inheriting", async () => {
     fixture.tab = "advanced";
     await mount(config({ connect_timeout_inherit: true }));
-    const timeout = [...document.querySelectorAll<HTMLInputElement>('input[type="number"]')].find((entry) => entry.value === "10" && !entry.disabled)!;
-    expect(timeout).toBeDefined();
-    timeout.value = "20";
-    timeout.dispatchEvent(new Event("input", { bubbles: true }));
-    await settle();
-    let release!: () => void;
-    fixture.settings.persistEditorSettings.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        release = resolve;
-      }),
-    );
+    // The connection dialog now inherits global timeouts without saving them.
+    fixture.stored = config({ host: "concurrently-edited.test", connect_timeout_inherit: true });
     button("Save").click();
-    await vi.waitFor(() => expect(fixture.settings.persistEditorSettings).toHaveBeenCalledOnce());
-    fixture.stored = config({ host: "concurrently-edited.test" });
-    release();
     await settle();
+    expect(fixture.settings.persistEditorSettings).not.toHaveBeenCalled();
     expect(fixture.store.updateConnection).not.toHaveBeenCalled();
     expect(document.querySelector("section")).not.toBeNull();
     expect(button("Save").disabled).toBe(false);

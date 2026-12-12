@@ -321,7 +321,7 @@ it.each([false, true])("keeps the original Oracle edit intent when the saved row
   }
   buttonNamed("Save").click();
   await settle();
-  expect(store.updateConnection).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: saved.id, name: "Renamed Oracle service", oracle_connection_type: modeChanged ? "sid" : "service_name" }), { oracleModeChanged: modeChanged });
+  expect(store.updateConnection).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: saved.id, name: "Renamed Oracle service", oracle_connection_type: modeChanged ? "sid" : "service_name" }), expect.objectContaining({ oracleModeChanged: modeChanged, expectedFingerprint: expect.any(String) }));
 });
 
 it("tests and saves an open connection with the latest inherited query timeout", async () => {

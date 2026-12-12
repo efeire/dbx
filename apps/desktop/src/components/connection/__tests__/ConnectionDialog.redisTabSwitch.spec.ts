@@ -209,6 +209,7 @@ describe("ConnectionDialog Redis editing (#13826)", () => {
           redis_sentinel_password: "",
           redis_sentinel_password_provided: true,
         }),
+        expect.objectContaining({ expectedFingerprint: expect.any(String) }),
       ),
     );
   });
@@ -236,6 +237,7 @@ describe("ConnectionDialog Redis editing (#13826)", () => {
           username: "legacy-user",
           password: "legacy-password",
         }),
+        expect.objectContaining({ expectedFingerprint: expect.any(String) }),
       ),
     );
   });
