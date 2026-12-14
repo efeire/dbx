@@ -18,7 +18,6 @@ mod startup_recovery;
 #[cfg(all(not(target_os = "windows"), not(test)))]
 #[path = "startup_recovery_noop.rs"]
 mod startup_recovery;
-mod tab_window_transfer;
 #[cfg(any(target_os = "windows", test))]
 mod webview2_legacy_css;
 #[cfg(target_os = "windows")]
@@ -2347,7 +2346,6 @@ pub fn run() {
         .manage(CloseBehaviorState::new())
         .manage(WindowOwnershipState::new())
         .manage(workspace_session::WorkspaceSessionState::default())
-        .manage(tab_window_transfer::TabWindowTransferState::default())
         .manage(commands::tab_drag_preview::TabDragPreviewState::default())
         .manage(commands::table_export::TableExportTasks::default())
         .manage(commands::plugin_file::PluginFileState::new())
@@ -2673,7 +2671,6 @@ pub fn run() {
                 return;
             }
             if let tauri::WindowEvent::Destroyed = event {
-                window.state::<tab_window_transfer::TabWindowTransferState>().window_destroyed(window.label());
                 window
                     .app_handle()
                     .state::<workspace_session::WorkspaceSessionState>()
@@ -2847,14 +2844,10 @@ pub fn run() {
             commands::app_settings::save_open_tabs_state,
             commands::app_settings::save_detached_tab_handoff,
             commands::app_settings::load_detached_tab_handoff,
-            tab_window_transfer::advance_tab_window_transfer,
-            tab_window_transfer::restore_tab_window_ownership,
-            tab_window_transfer::report_tab_window_transaction_state,
             commands::app_settings::list_detached_tab_handoffs,
             commands::app_settings::list_workspace_window_names,
             commands::app_settings::rename_workspace_window,
             commands::app_settings::delete_detached_tab_handoff,
-            commands::app_settings::clear_detached_handoff_transaction,
             commands::app_settings::approve_detached_window_close,
             commands::app_settings::load_saved_sql_editor_positions,
             commands::app_settings::load_sql_document_bookmarks,
@@ -2918,7 +2911,6 @@ pub fn run() {
             commands::salesforce_oauth::salesforce_current_user,
             commands::connection::connect_db,
             commands::connection::connect_db_with_info,
-            commands::connection::reserve_connection_attempt,
             commands::connection::connection_final_proxy_port,
             commands::connection::disconnect_db,
             commands::connection::close_database_connection,
@@ -3097,6 +3089,7 @@ pub fn run() {
             commands::query::build_duplicate_table_structure_sql,
             commands::query::build_copy_table_data_sql,
             commands::query::build_executable_object_source_statements,
+            commands::query::build_new_object_source_statements,
             commands::query::validate_oracle_executable_object_source,
             commands::query::prepare_oracle_trigger_sql,
             commands::query::fingerprint_oracle_routine_object_source,

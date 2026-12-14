@@ -15,7 +15,7 @@ function deferred<T>() {
 
 async function fixture(extra: Partial<ConnectionConfig> = {}) {
   const persisted = new Map<string, ConnectionConfig>();
-  const saveConnections = vi.fn(async (configs: ConnectionConfig[], removedIds: string[] = []): Promise<void | { timeouts: Partial<ConnectionConfig>[] }> => {
+  const saveConnections = vi.fn(async (configs: ConnectionConfig[], removedIds: string[] = []) => {
     configs.forEach((config) => persisted.set(config.id, JSON.parse(JSON.stringify(config))));
     removedIds.forEach((id) => persisted.delete(id));
   });
@@ -78,14 +78,12 @@ describe("successful Schema reads migrate legacy visibility", () => {
   it("serializes a global timeout save with migration of the same connection", async () => {
     const { store, saveConnections, persisted } = await fixture({ connect_timeout_inherit: true, connect_timeout_secs: 10, visible_schemas: { app: [] } });
     const pending = deferred<void>();
-    saveConnections.mockImplementationOnce(async () => {
+    saveConnections.mockImplementationOnce(async (configs) => {
       await pending.promise;
-      const timeouts = { id: "pg", connect_timeout_secs: 30, edit_revision: "timeout-refresh" };
-      persisted.set("pg", { ...persisted.get("pg")!, ...timeouts });
-      return { timeouts: [timeouts] };
+      configs.forEach((config) => persisted.set(config.id, JSON.parse(JSON.stringify(config))));
     });
     const settings = store.applyGlobalTimeouts({ connectTimeoutSecs: 30 });
-    await vi.waitFor(() => expect(saveConnections).toHaveBeenCalledWith([], [], expect.objectContaining({ refreshTimeoutIds: ["pg"], refreshTimeoutValues: expect.objectContaining({ connect_timeout_secs: 30 }) })));
+    await vi.waitFor(() => expect(saveConnections).toHaveBeenCalledTimes(1));
     const stale = expect(store.readVisibleSchemaSelection("pg", "app")).rejects.toThrow("superseded");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(saveConnections).toHaveBeenCalledTimes(1);
@@ -230,7 +228,7 @@ describe("successful Schema reads migrate legacy visibility", () => {
     await deleting;
     expect(store.getConfig("pg")).toBeUndefined();
     expect(persisted.has("pg")).toBe(false);
-    expect(saveConnections).toHaveBeenLastCalledWith([], ["pg"], expect.objectContaining({ conditions: expect.objectContaining({ deletes: { pg: null } }) }));
+    expect(saveConnections).toHaveBeenLastCalledWith([], ["pg"]);
   });
 
   it("keeps another connection's migration when deletion finishes later", async () => {

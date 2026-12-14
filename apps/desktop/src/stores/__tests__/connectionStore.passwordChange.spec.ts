@@ -1,6 +1,6 @@
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionConfig, ConnectionSaveOptions } from "@/types/database";
+import type { ConnectionConfig } from "@/types/database";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
 
 const api = vi.hoisted(() => ({
@@ -31,8 +31,6 @@ vi.mock("@/stores/queryStore", () => ({
   useQueryStore: () => ({
     rollbackConnectionTransactions: retainedTabRefresh,
     closeConnectionTabs: retainedTabRefresh,
-    settleConnectionTransactions: () => true,
-    hasUnsettledConnectionTransactions: () => false,
     releaseConnectionTabs: retainedTabRefresh,
     invalidateConnectionMetadata: vi.fn(),
     tabs: [],
@@ -49,19 +47,7 @@ const config: ConnectionConfig = {
   username: "fixture_self",
   password: "fixture-old",
   save_password: true,
-  edit_revision: "original",
-  password_retirement_proof: "password-original",
 };
-
-const retirementProof = { credentialRevision: "password-original", runtimeReceipt: "runtime-fixture" };
-
-function passwordRetirementReply(row: ConnectionConfig, options: ConnectionSaveOptions) {
-  if (row.password_retirement_proof !== options.retirePassword?.proof.credentialRevision) throw new Error("CONNECTION_EDIT_CONFLICT");
-  return {
-    connection: { ...row, password: "", save_password: false, edit_revision: "retired", password_retirement_proof: "password-retired" },
-    runtimeRetired: true,
-  };
-}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -97,90 +83,49 @@ describe("connectionStore password retirement", () => {
     const store = useConnectionStore();
     store.connections = [{ ...config }, { ...config, id: "other-connection", password: "other-secret" }];
     store.connectedIds.add(config.id);
-    api.saveConnections.mockImplementation(async (rows: ConnectionConfig[], _: string[], options: ConnectionSaveOptions) => {
-      if (options.retirePassword) return passwordRetirementReply(store.getConfig(options.retirePassword.id)!, options);
-      return { connections: rows };
-    });
     return store;
   }
 
   it("blocks retained-tab reconnects before disconnect and clears only the changed connection", async () => {
     const store = await storeWithConnection();
-    const releaseRetirement = deferred<void>();
-    api.saveConnections.mockImplementationOnce(async (_: ConnectionConfig[], __: string[], options: ConnectionSaveOptions) => {
-      await releaseRetirement.promise;
-      return passwordRetirementReply(config, options);
-    });
+    let finishDisconnect!: () => void;
+    api.disconnectDb.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDisconnect = resolve;
+        }),
+    );
     let retainedTabError: unknown;
     retainedTabRefresh.mockImplementation(() => {
       void store.ensureConnected(config.id).catch((error) => {
         retainedTabError = error;
       });
     });
-    const retirement = store.retirePasswordAfterChange(config.id, retirementProof);
+    const retirement = store.retirePasswordAfterChange(config.id);
     await expect(store.ensureConnected(config.id)).rejects.toThrow();
     await expect(store.connect(config)).rejects.toThrow();
-    releaseRetirement.resolve();
-    const outcome = await retirement;
-    expect(outcome).toEqual({ status: "retired", fingerprint: connectionConfigFingerprint(store.getConfig(config.id)!) });
+    await vi.waitFor(() => expect(retainedTabRefresh).toHaveBeenCalled());
+    finishDisconnect();
+    await expect(retirement).resolves.toEqual({ status: "retired", fingerprint: connectionConfigFingerprint({ ...config, password: "", save_password: false }) });
     expect(retainedTabError).toBeInstanceOf(Error);
     expect(api.connectDb).not.toHaveBeenCalled();
     expect(api.checkConnectionHealth).not.toHaveBeenCalled();
-    expect(api.forgetSessionCredential).not.toHaveBeenCalled();
-    expect(api.disconnectDb).not.toHaveBeenCalled();
+    expect(api.forgetSessionCredential).toHaveBeenCalledWith(config.id);
+    expect(api.disconnectDb.mock.invocationCallOrder[0]).toBeLessThan(api.forgetSessionCredential.mock.invocationCallOrder[0]);
     expect(store.getConfig(config.id)).toMatchObject({ password: "", save_password: false });
     expect(store.getConfig("other-connection")?.password).toBe("other-secret");
-    expect(api.saveConnections).toHaveBeenCalledWith([], [], { retirePassword: { id: config.id, proof: retirementProof } });
+    expect(api.saveConnections).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ id: config.id, password: "", save_password: false })]));
     await expect(store.ensureConnected(config.id, { forceReconnect: true })).rejects.toThrow();
   });
 
   it("requires fresh input for explicit reconnect even if a caller retains the old config", async () => {
     const store = await storeWithConnection();
-    await store.retirePasswordAfterChange(config.id, retirementProof);
+    await store.retirePasswordAfterChange(config.id);
     await store.connect(config);
     expect(requestPassword).toHaveBeenCalledTimes(1);
     expect(api.connectDb).toHaveBeenCalledWith(expect.objectContaining({ password: "fixture-new", save_password: false }), expect.any(Number));
     expect(store.getConfig(config.id)?.password).toBe("");
     await expect(store.ensureConnected(config.id, { verifyHealth: false })).resolves.toBeUndefined();
-  });
-
-  it("retires a remembered password that committed before its acknowledgement reached this window", async () => {
-    const store = await storeWithConnection();
-    const original = { ...config, password: "", save_password: false };
-    store.connections[0] = original;
-    store.connectedIds.delete(config.id);
-    let persisted = original;
-    const committed = deferred<void>();
-    const acknowledge = deferred<void>();
-    api.sessionCredentialStatus.mockResolvedValue(false);
-    requestPassword.mockResolvedValueOnce({ password: config.password, rememberPassword: true });
-    api.saveConnections.mockImplementation(async ([row]: ConnectionConfig[], _: string[], options: ConnectionSaveOptions) => {
-      if (options.retirePassword) {
-        const result = passwordRetirementReply(persisted, options);
-        persisted = result.connection;
-        return result;
-      }
-      if (options.conditions?.updates[config.id] !== persisted.edit_revision) throw new Error("CONNECTION_EDIT_CONFLICT");
-      const result = { ...row, edit_revision: "remembered", password_retirement_proof: "password-remembered" };
-      persisted = result;
-      if (row.save_password) {
-        committed.resolve();
-        await acknowledge.promise;
-      }
-      return { connections: [result] };
-    });
-    const connecting = store.connect(original).catch((error: unknown) => error);
-    await committed.promise;
-    const retiring = store.retirePasswordAfterChange(config.id, retirementProof);
-    await vi.waitFor(() => expect(api.saveConnections).toHaveBeenCalledTimes(2));
-    expect(api.disconnectDb).not.toHaveBeenCalled();
-    acknowledge.resolve();
-
-    await expect(retiring).resolves.toMatchObject({ status: "retired" });
-    expect(await connecting).toBeInstanceOf(Error);
-    expect(persisted).toMatchObject({ password: "", save_password: false, edit_revision: "retired" });
-    expect(store.getConfig(config.id)).toMatchObject(persisted);
-    expect(api.saveConnections.mock.calls.map(([, , options]) => options.retirePassword?.proof.credentialRevision ?? options.conditions.updates[config.id])).toEqual(["original", "password-original", "password-remembered"]);
   });
 
   describe.each(["connect", "ensureConnected"] as const)("%s credential persistence", (method) => {
@@ -193,18 +138,13 @@ describe("connectionStore password retirement", () => {
       const persisted = new Map(store.connections.map((connection) => [connection.id, { ...connection }]));
       const entered = deferred<void>();
       const finish = deferred<void>();
-      api.saveConnections.mockImplementation(async (configs: ConnectionConfig[], removedIds: string[], options: ConnectionSaveOptions) => {
+      api.saveConnections.mockImplementation(async (configs: ConnectionConfig[], removedIds: string[] = []) => {
         if (configs.some((connection) => connection.id === config.id && connection.password === config.password)) {
           entered.resolve();
           await finish.promise;
         }
-        for (const id of removedIds) {
-          if (persisted.get(id)?.edit_revision !== options.conditions?.deletes[id]) throw new Error("CONNECTION_EDIT_CONFLICT");
-          persisted.delete(id);
-        }
-        const saved = configs.map((connection) => ({ ...connection, edit_revision: "late-save" }));
-        for (const connection of saved) persisted.set(connection.id, connection);
-        return { connections: saved };
+        for (const id of removedIds) persisted.delete(id);
+        for (const connection of configs) persisted.set(connection.id, { ...connection });
       });
       api.sessionCredentialStatus.mockResolvedValue(false);
       requestPassword.mockResolvedValueOnce({ password: config.password, rememberPassword: true });
@@ -215,7 +155,7 @@ describe("connectionStore password retirement", () => {
       persisted.delete(config.id);
       finish.resolve();
       await connecting;
-      expect(api.saveConnections).toHaveBeenLastCalledWith([], [config.id], expect.objectContaining({ conditions: expect.objectContaining({ deletes: { [config.id]: "late-save" } }) }));
+      expect(api.saveConnections).toHaveBeenLastCalledWith([], [config.id]);
       expect(persisted.has(config.id)).toBe(false);
       expect(persisted.get("other-connection")).toEqual(originalOther);
       expect(store.getConfig("other-connection")).toEqual(originalOther);
@@ -232,30 +172,15 @@ describe("connectionStore password retirement", () => {
       const oldSave = deferred<void>();
       const oldSaveEntered = deferred<void>();
       let persisted = store.connections.map((connection) => ({ ...connection }));
-      let nextRevision = 0;
-      api.saveConnections.mockImplementation(async (snapshot: ConnectionConfig[], _: string[], options: ConnectionSaveOptions) => {
-        if (options.retirePassword) {
-          const result = passwordRetirementReply(
-            persisted.find((connection) => connection.id === config.id)!,
-            options,
-          );
-          persisted = persisted.map((connection) => (connection.id === config.id ? result.connection : connection));
-          return result;
-        }
+      api.saveConnections.mockImplementation(async (snapshot: ConnectionConfig[], removedIds: string[] = []) => {
         const saved = snapshot.map((connection) => ({ ...connection }));
         if (saved.find((connection) => connection.id === config.id)?.password === config.password) {
           oldSaveEntered.resolve();
           await oldSave.promise;
         }
-        const byId = new Map(persisted.map((connection) => [connection.id, connection]));
-        for (const connection of saved) {
-          if (byId.get(connection.id)?.edit_revision !== options.conditions?.updates[connection.id]) {
-            throw new Error("CONNECTION_EDIT_CONFLICT");
-          }
-          byId.set(connection.id, { ...connection, edit_revision: `saved-${++nextRevision}`, password_retirement_proof: `password-${nextRevision}` });
-        }
-        persisted = [...byId.values()];
-        return { connections: saved.map((connection) => byId.get(connection.id)) };
+        const merged = new Map(persisted.filter((connection) => !removedIds.includes(connection.id)).map((connection) => [connection.id, connection]));
+        for (const connection of saved) merged.set(connection.id, connection);
+        persisted = [...merged.values()];
       });
       api.sessionCredentialStatus.mockResolvedValue(false);
       requestPassword.mockResolvedValueOnce({ password: config.password, rememberPassword: true });
@@ -264,14 +189,21 @@ describe("connectionStore password retirement", () => {
       await oldSaveEntered.promise;
       const waiting = method === "ensureConnected" ? store.ensureConnected(config.id, { forceReconnect: true }).catch((error: unknown) => error) : undefined;
       expect(store.connectedIds.has(config.id)).toBe(true);
-      await store.retirePasswordAfterChange(config.id, retirementProof);
+      await store.retirePasswordAfterChange(config.id);
       expect(store.getConfig(config.id)).toMatchObject({ password: "", save_password: false });
       expect(persisted.find((connection) => connection.id === config.id)).toMatchObject({ password: "", save_password: false });
 
       if (reconnect !== "none") {
         requestPassword.mockResolvedValueOnce({ password: "fixture-new", rememberPassword: reconnect === "remembered" });
-        await store.connect(unsaved);
+        const fresh = store.connect(unsaved);
+        await vi.waitFor(() => expect(api.connectDb).toHaveBeenLastCalledWith(expect.objectContaining({ password: "fixture-new" }), expect.any(Number)));
+        if (reconnect === "remembered") {
+          expect(store.getConfig(config.id)).toMatchObject({ password: "", save_password: false });
+          oldSave.resolve();
+        }
+        await fresh;
         expect(api.connectDb).toHaveBeenLastCalledWith(expect.objectContaining({ password: "fixture-new" }), expect.any(Number));
+        if (reconnect === "remembered") expect(store.getConfig(config.id)).toMatchObject({ password: "fixture-new", save_password: true });
       }
       const current = store.connections.map((connection) => ({ ...connection }));
       const active = store.activeConnectionId;
@@ -282,8 +214,9 @@ describe("connectionStore password retirement", () => {
       const waitingResult = await waiting;
 
       expect.soft(store.connections).toEqual(current);
-      expect.soft(store.getConfig(config.id)).toMatchObject(persisted.find((connection) => connection.id === config.id)!);
-      expect(api.saveConnections).toHaveBeenCalledTimes(reconnect === "remembered" ? 3 : 2);
+      expect.soft(persisted).toEqual(current);
+      expect(api.saveConnections).toHaveBeenCalledTimes(reconnect === "remembered" ? 4 : 3);
+      expect(api.saveConnections.mock.calls.every(([saved]) => saved.every((connection: ConnectionConfig) => connection.id === config.id))).toBe(true);
       expect(store.connectedIds.has(config.id)).toBe(reconnect !== "none");
       expect(store.activeConnectionId).toBe(active);
       expect(store.connectionErrors[config.id]).toBe(currentError);
@@ -315,7 +248,7 @@ describe("connectionStore password retirement", () => {
       await metadataEntered.promise;
       expect(store.connectedIds.has(config.id)).toBe(true);
       expect(api.saveConnections).not.toHaveBeenCalled();
-      await store.retirePasswordAfterChange(config.id, retirementProof);
+      await store.retirePasswordAfterChange(config.id);
       if (reconnect) await store.connect(unsaved);
       const current = store.connections.map((connection) => ({ ...connection }));
       const active = store.activeConnectionId;
@@ -325,11 +258,11 @@ describe("connectionStore password retirement", () => {
 
       expect(store.connections).toEqual(current);
       expect(api.saveConnections).toHaveBeenCalledTimes(1);
-      expect(api.saveConnections).toHaveBeenLastCalledWith([], [], { retirePassword: { id: config.id, proof: retirementProof } });
+      expect(api.saveConnections).toHaveBeenLastCalledWith(current.filter((connection) => connection.id === config.id));
       expect(store.connectedIds.has(config.id)).toBe(reconnect);
       expect(store.activeConnectionId).toBe(active);
       expect(store.connectionErrors[config.id]).toBe(currentError);
-      expect(api.disconnectDb).not.toHaveBeenCalled();
+      expect(api.disconnectDb).toHaveBeenCalledTimes(1);
       expect(result).toBeInstanceOf(Error);
     });
   });
@@ -345,7 +278,7 @@ describe("connectionStore password retirement", () => {
     );
     const disconnect = store.disconnect(config.id);
     const pendingConnect = (method === "connect" ? store.connect(config) : store.ensureConnected(config.id)).catch((error: unknown) => error);
-    const retirement = store.retirePasswordAfterChange(config.id, retirementProof);
+    const retirement = store.retirePasswordAfterChange(config.id);
     finishDisconnect();
     await Promise.all([disconnect, retirement]);
     expect(await pendingConnect).toBeInstanceOf(Error);
@@ -354,7 +287,7 @@ describe("connectionStore password retirement", () => {
 
   it("keeps automatic reconnect blocked when fresh input is cancelled or rejected", async () => {
     const store = await storeWithConnection();
-    await store.retirePasswordAfterChange(config.id, retirementProof);
+    await store.retirePasswordAfterChange(config.id);
     requestPassword.mockResolvedValueOnce(null);
     await expect(store.connect(config)).rejects.toThrow();
     expect(api.connectDb).not.toHaveBeenCalled();
@@ -364,60 +297,62 @@ describe("connectionStore password retirement", () => {
     expect(store.getConfig(config.id)?.password).toBe("");
   });
 
-  it("stays blocked if password retirement fails after the server changed the password", async () => {
+  it.each(["saveConnections", "disconnectDb", "sessionCredentialStatus", "forgetSessionCredential"] as const)("stays blocked if %s fails after the server changed the password", async (method) => {
     const store = await storeWithConnection();
-    api.saveConnections.mockRejectedValueOnce(new Error("fixture cleanup failure"));
-    await expect(store.retirePasswordAfterChange(config.id, retirementProof)).rejects.toThrow();
+    api[method].mockRejectedValueOnce(new Error("fixture cleanup failure"));
+    await expect(store.retirePasswordAfterChange(config.id)).rejects.toThrow();
     await expect(store.ensureConnected(config.id)).rejects.toThrow();
     await expect(store.connect(config)).rejects.toThrow();
     expect(api.connectDb).not.toHaveBeenCalled();
     expect(store.getConfig(config.id)?.password).toBe("");
   });
 
-  it("leaves runtime credential retirement to the exact backend snapshot", async () => {
+  it("does not forget a nonexistent transient password for a saved-password connection", async () => {
     const store = await storeWithConnection();
     api.sessionCredentialStatus.mockResolvedValue(false);
-    await store.retirePasswordAfterChange(config.id, retirementProof);
+    await store.retirePasswordAfterChange(config.id);
     expect(api.forgetSessionCredential).not.toHaveBeenCalled();
     expect(store.connectedIds.has(config.id)).toBe(false);
   });
 
   it("skips retirement when the acknowledgement belongs to an edited same-id connection", async () => {
     const store = await storeWithConnection();
-    store.connections[0] = { ...config, host: "edited-host", password_retirement_proof: "password-edited" };
+    const expectedFingerprint = connectionConfigFingerprint(config);
+    store.connections[0] = { ...config, host: "edited-host" };
 
-    await expect(store.retirePasswordAfterChange(config.id, retirementProof)).resolves.toEqual({ status: "skipped" });
+    await expect(store.retirePasswordAfterChange(config.id, expectedFingerprint)).resolves.toEqual({ status: "skipped" });
 
     expect(store.getConfig(config.id)).toMatchObject({ host: "edited-host", password: config.password, save_password: true });
     expect(api.disconnectDb).not.toHaveBeenCalled();
-    expect(api.saveConnections).toHaveBeenCalledWith([], [], { retirePassword: { id: config.id, proof: retirementProof } });
+    expect(api.saveConnections).not.toHaveBeenCalled();
     expect(api.sessionCredentialStatus).not.toHaveBeenCalled();
     expect(api.forgetSessionCredential).not.toHaveBeenCalled();
   });
 
-  it("does not publish a delayed retirement after a different login has been loaded", async () => {
+  it("does not forget credentials or write retirement state after config changes during cleanup", async () => {
     const store = await storeWithConnection();
-    const completion = deferred<void>();
-    const entered = deferred<void>();
-    api.saveConnections.mockImplementationOnce(async (_: ConnectionConfig[], __: string[], options: ConnectionSaveOptions) => {
-      entered.resolve();
-      await completion.promise;
-      return passwordRetirementReply(config, options);
+    const expectedFingerprint = connectionConfigFingerprint(config);
+    const credentialStatus = deferred<boolean>();
+    const statusEntered = deferred<void>();
+    api.sessionCredentialStatus.mockImplementationOnce(() => {
+      statusEntered.resolve();
+      return credentialStatus.promise;
     });
 
-    const retirement = store.retirePasswordAfterChange(config.id, retirementProof);
-    await entered.promise;
-    store.connections[0] = { ...config, host: "edited-host", password_retirement_proof: "password-edited" };
-    completion.resolve();
+    const retirement = store.retirePasswordAfterChange(config.id, expectedFingerprint);
+    await statusEntered.promise;
+    store.connections[0] = { ...store.getConfig(config.id)!, host: "edited-host" };
+    credentialStatus.resolve(true);
 
     await expect(retirement).resolves.toEqual({ status: "skipped" });
     expect(api.forgetSessionCredential).not.toHaveBeenCalled();
-    expect(store.getConfig(config.id)).toMatchObject({ host: "edited-host", password: config.password, save_password: true });
+    expect(store.getConfig(config.id)).toMatchObject({ host: "edited-host", password: "", save_password: false });
     expect(store.connectionErrors[config.id]).toBeUndefined();
   });
 
   it("does not apply old disconnect tab handling after config changes during metadata cleanup", async () => {
     const store = await storeWithConnection();
+    const expectedFingerprint = connectionConfigFingerprint(config);
     const metadataRead = deferred<null>();
     const metadataEntered = deferred<void>();
     api.loadSchemaCache.mockImplementationOnce(() => {
@@ -425,7 +360,7 @@ describe("connectionStore password retirement", () => {
       return metadataRead.promise;
     });
 
-    const retirement = store.retirePasswordAfterChange(config.id, retirementProof);
+    const retirement = store.retirePasswordAfterChange(config.id, expectedFingerprint);
     await metadataEntered.promise;
     store.connections[0] = { ...store.getConfig(config.id)!, host: "edited-host" };
     metadataRead.resolve(null);

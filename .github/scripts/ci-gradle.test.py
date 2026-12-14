@@ -76,6 +76,14 @@ class AcquisitionTests(unittest.TestCase):
                          ["primary", "primary", "backup", "backup"])
         self.assertEqual(self.sleeps, [])
 
+    def test_jdbc_tests_use_the_plugin_directory_and_preserve_the_test_exit_code(self):
+        command = ["./gradlew", "--no-daemon", "test", "--tests", "app.dbx.jdbc.StatementCancelTest"]
+        with patch.object(sys, "argv", ["ci-gradle.py", "jdbc-test", "--", *command]), \
+                patch.object(gradle.signal, "signal"), \
+                patch.object(gradle, "acquire_and_run", return_value=1) as run:
+            self.assertEqual(gradle.main(), 1)
+        run.assert_called_once_with(gradle.ROOT / "plugins/jdbc", "jdbc-test", command)
+
     def test_transient_retries_once_before_backup(self):
         self.assertEqual(self.execute([OK, failure(503), failure(503), OK, OK]), 0)
         self.assertEqual(self.sleeps, [2])

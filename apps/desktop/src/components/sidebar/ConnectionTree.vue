@@ -22,6 +22,7 @@ import {
   filterSidebarTreeToConnectedConnections,
   findNodePathByIdentity,
   mergeSidebarRegexIndexScopes,
+  narrowRemotelySearchedTables,
   qualifiedTableQueryMatchesScope,
   resolveSidebarFilterGuards,
   splitQualifiedTableQuery,
@@ -151,8 +152,9 @@ const { toast } = useToast();
 const searchQuery = ref("");
 const deferredSearchQuery = ref("");
 const regexMode = ref(false);
-// The saved preference applies to the top search only; database-inline searches
-// retain their local/remote contracts. Regex continues to override plain text.
+// The saved preference applies to both the top search and database-inline table
+// searches (local and remote). Top-search regex mode still overrides plain text
+// without overwriting the saved preference.
 const searchMatchMode = computed(() => settingsStore.editorSettings.sidebarSearchMatchMode);
 store.sidebarSearchQuery = "";
 const showConnectedConnectionsOnly = ref(false);
@@ -323,7 +325,7 @@ async function disconnectAllActiveConnections() {
   try {
     const result = await disconnectSidebarConnections(connectionIds, (connectionId) => store.disconnect(connectionId));
     if (!result.failed) {
-      if (result.succeeded) toast(t("connection.disconnectedSelected", { count: result.succeeded }), 2000);
+      toast(t("connection.disconnectedSelected", { count: connectionIds.length }), 2000);
     } else if (result.succeeded > 0) {
       toast(t("connection.disconnectSelectedPartial", { succeeded: result.succeeded, failed: result.failed }), 5000);
     } else {
@@ -936,7 +938,18 @@ const localSearchTreeNodes = computed(() => {
   }
 
   if (!isTreeSearchFiltering.value) nodes = filterConnectionIndexes(nodes, indexSearchConnectionIds.value, connectionIndexSearchQueries.value);
-  nodes = filterLocallySearchedTables(nodes, { enabled: settingsStore.editorSettings.sidebarTableSearchLocal, queries: store.sidebarTableSearchQueries, indexedResults: localTableSearchResults.value, resolveIndexedTable: store.resolveSidebarSearchDetailTable });
+  nodes = filterLocallySearchedTables(nodes, {
+    enabled: settingsStore.editorSettings.sidebarTableSearchLocal,
+    queries: store.sidebarTableSearchQueries,
+    indexedResults: localTableSearchResults.value,
+    matchMode: searchMatchMode.value,
+    resolveIndexedTable: store.resolveSidebarSearchDetailTable,
+  });
+  nodes = narrowRemotelySearchedTables(nodes, {
+    enabled: !settingsStore.editorSettings.sidebarTableSearchLocal,
+    queries: store.sidebarTableSearchQueries,
+    matchMode: searchMatchMode.value,
+  });
   const qualified = qualifiedGlobalSearch.value;
   const treeSearchOptions = {
     regexMode: regexMode.value,

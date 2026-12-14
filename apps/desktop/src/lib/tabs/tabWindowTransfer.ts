@@ -1,6 +1,6 @@
 import { emitTo } from "@tauri-apps/api/event";
 import type { SavedOpenTab } from "@/lib/app/openTabsPersistence";
-import { canTransferTabDraft, serializeOpenTabs } from "@/lib/app/openTabsPersistence";
+import { serializeOpenTabs } from "@/lib/app/openTabsPersistence";
 import { isDetachedWindowLabel } from "@/lib/app/windowContext";
 import { safeLocalStorageGet, safeLocalStorageRemove, safeLocalStorageSet } from "@/lib/backend/safeStorage";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
@@ -24,7 +24,9 @@ export const TAB_DRAG_PREVIEW_CONTENT_EVENT = "dbx:tab-drag-preview-content";
 const DETACHED_TAB_QUERY = "dbxTransfer";
 const DETACHED_TAB_WINDOW_SESSION_KEY = "dbx-detached-tab-window";
 const TRANSFER_STORAGE_PREFIX = "dbx-tab-window-transfer:";
+const ACCEPTED_STORAGE_PREFIX = "dbx-tab-window-transfer-accepted:";
 const SHARED_TRANSFER_PREFIX = "dbx-tab-window-transfer:";
+const SHARED_ACCEPTED_PREFIX = "dbx-tab-window-transfer-accepted:";
 const ACTIVE_TRANSFER_STORAGE_KEY = "dbx-active-tab-window-transfer";
 const ACTIVE_TRANSFER_MAX_AGE_MS = 20_000;
 let tabDragPreviewWebviewCreationPending = false;
@@ -94,8 +96,7 @@ export interface TabSchemaScope {
 }
 
 export function tabsUseSchema(tabs: readonly QueryTab[], scope: TabSchemaScope): boolean {
-  const matchesScope = (target: { connectionId?: string; database?: string; schema?: string }) => target.connectionId === scope.connectionId && target.database === scope.database && target.schema === scope.schema;
-  return tabs.some((tab) => matchesScope(tab) || tab.resultRuns?.some((run) => run.multiDbExecution && matchesScope(run.multiDbExecution.target)));
+  return tabs.some((tab) => tab.connectionId === scope.connectionId && tab.database === scope.database && tab.schema === scope.schema);
 }
 
 export interface TabWindowInfoRequest {
@@ -127,6 +128,10 @@ function transferStorageKey(transferId: string): string {
   return `${TRANSFER_STORAGE_PREFIX}${transferId}`;
 }
 
+function acceptedStorageKey(transferId: string): string {
+  return `${ACCEPTED_STORAGE_PREFIX}${transferId}`;
+}
+
 function activeTransferStorageValue(transferId: string): string {
   return JSON.stringify({ transferId, startedAt: Date.now() });
 }
@@ -151,17 +156,17 @@ export function createTabWindowTransfer(tab: QueryTab, sourceWindowLabel: string
   return {
     transferId: uuid(),
     sourceWindowLabel,
-    tab: JSON.parse(JSON.stringify(serializeOpenTabs([tab])[0]!, jsonSafeReplacer)) as SavedOpenTab,
+    tab: serializeOpenTabs([tab])[0]!,
     liveTab: JSON.parse(JSON.stringify(tab, jsonSafeReplacer)) as QueryTab,
   };
 }
 
 export function createTabWindowGroupTransfer(tabs: readonly QueryTab[], sourceWindowLabel: string, activeTabId?: string | null): TabWindowTransferPayload | null {
   const uniqueTabs = [...new Map(tabs.map((tab) => [tab.id, tab])).values()];
-  if (!uniqueTabs.length || uniqueTabs.some((tab) => !canTransferTabDraft(tab))) return null;
+  if (!uniqueTabs.length) return null;
   const payload = createTabWindowTransfer(uniqueTabs[0], sourceWindowLabel);
   payload.additionalTabs = uniqueTabs.slice(1).map((tab) => ({
-    tab: JSON.parse(JSON.stringify(serializeOpenTabs([tab])[0]!, jsonSafeReplacer)) as SavedOpenTab,
+    tab: serializeOpenTabs([tab])[0]!,
     liveTab: JSON.parse(JSON.stringify(tab, jsonSafeReplacer)) as QueryTab,
   }));
   payload.activeTabId = uniqueTabs.some((tab) => tab.id === activeTabId) ? activeTabId! : payload.tab.id;
@@ -279,9 +284,7 @@ export function clearTabWindowTransfer(transferId: string): void {
   } catch {
     safeLocalStorageRemove(ACTIVE_TRANSFER_STORAGE_KEY);
   }
-  if (isTauriRuntime()) {
-    void import("@tauri-apps/api/core").then(({ invoke }) => invoke("delete_detached_tab_handoff", { tabId: `${SHARED_TRANSFER_PREFIX}${transferId}` })).catch(() => undefined);
-  }
+  void consumeSharedTransfer(`${SHARED_TRANSFER_PREFIX}${transferId}`);
 }
 
 export async function consumeDetachedTabTransfer(): Promise<TabWindowTransferPayload | null> {
@@ -303,6 +306,29 @@ export async function consumeDetachedTabTransfer(): Promise<TabWindowTransferPay
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
   }
   return payload;
+}
+
+export async function markTabWindowTransferAccepted(transferId: string): Promise<void> {
+  safeLocalStorageSet(acceptedStorageKey(transferId), String(Date.now()));
+  await saveSharedTransfer(`${SHARED_ACCEPTED_PREFIX}${transferId}`, { acceptedAt: Date.now() });
+}
+
+export async function consumeTabWindowTransferAccepted(transferId: string): Promise<boolean> {
+  const key = acceptedStorageKey(transferId);
+  if (safeLocalStorageGet(key) !== null) {
+    safeLocalStorageRemove(key);
+    return true;
+  }
+  return (await consumeSharedTransfer(`${SHARED_ACCEPTED_PREFIX}${transferId}`)) !== null;
+}
+
+export async function waitForTabWindowTransferAccepted(transferId: string, timeoutMs = 350): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await consumeTabWindowTransferAccepted(transferId)) return true;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  return consumeTabWindowTransferAccepted(transferId);
 }
 
 /**
@@ -637,10 +663,6 @@ export async function notifyTabWindowsChanged(label: string): Promise<void> {
   await emit(WORKSPACE_WINDOWS_CHANGED_EVENT, label);
 }
 
-export function detachedWorkspaceWindowLabel(transferId: string): string {
-  return `dbx-tab-${transferId}`;
-}
-
 export async function createDetachedTabWindow(payload: TabWindowTransferPayload, placement?: TabWindowPlacement): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   await storeDetachedTabTransfer(payload);
@@ -648,7 +670,7 @@ export async function createDetachedTabWindow(payload: TabWindowTransferPayload,
   const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
   const url = new URL(window.location.href);
   url.searchParams.set(DETACHED_TAB_QUERY, payload.transferId);
-  const label = detachedWorkspaceWindowLabel(payload.transferId);
+  const label = `dbx-tab-${payload.transferId}`;
   let bounds: { width: number; height: number; minWidth: number; minHeight: number; x?: number; y?: number } = { width: 1200, height: 800, minWidth: 900, minHeight: 600 };
   try {
     const { cursorPosition, monitorFromPoint, currentMonitor } = await import("@tauri-apps/api/window");

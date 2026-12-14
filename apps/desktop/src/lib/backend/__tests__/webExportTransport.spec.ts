@@ -5,23 +5,21 @@ const fetchMock = vi.fn();
 const anchor = { href: "", click: vi.fn() };
 const close = vi.fn();
 let streamUrl: string;
-let open: () => void;
 let done: (exportId: string, generation: string) => void;
 
 class MockEvents {
-  onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   close = close;
 
   constructor(url: string) {
     streamUrl = url;
-    open = () => this.onopen?.();
     done = (exportId, generation) => this.onmessage?.({ data: JSON.stringify({ exportId, generation, status: "Done", rowsExported: 1, totalRows: 1 }) });
   }
 }
 
 beforeEach(() => {
+  streamUrl = "";
   fetchMock.mockReset();
   close.mockReset();
   anchor.click.mockReset();
@@ -41,13 +39,11 @@ it.each([
   fetchMock.mockImplementationOnce(() => new Promise((resolve) => (respond = resolve)));
   const progress = vi.fn();
   const completion = start({ exportId: "same-id" } as never, progress);
-  expect(streamUrl).toContain(`/api/export/${kind}/progress/same-id`);
-  expect(fetchMock).not.toHaveBeenCalled();
-  open();
-  done("same-id", "earlier");
-  expect(anchor.click).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(streamUrl).toBe("");
   respond(Response.json({ exportId: "same-id", generation: "current" }));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await vi.waitFor(() => expect(streamUrl).toContain(`/api/export/${kind}/progress/same-id`));
+  done("same-id", "earlier");
   expect(progress).not.toHaveBeenCalled();
   expect(anchor.click).not.toHaveBeenCalled();
   done("same-id", "current");
@@ -58,28 +54,25 @@ it.each([
   expect(close).toHaveBeenCalledOnce();
 });
 
-it("ignores replayed completion and does not cancel a denied table export", async () => {
+it("does not subscribe to or cancel a denied table export", async () => {
   let respond!: (response: Response) => void;
   fetchMock.mockImplementationOnce(() => new Promise((resolve) => (respond = resolve)));
   const progress = vi.fn();
   const completion = startTableExport({ exportId: "denied" } as never, progress);
-  open();
   const cancellation = cancelTableExport("denied");
-  done("denied", "other-task");
   respond(Response.json({ error: "already exists" }, { status: 409 }));
   await expect(completion).rejects.toBeDefined();
   await cancellation;
   expect(fetchMock).toHaveBeenCalledOnce();
   expect(progress).not.toHaveBeenCalled();
   expect(anchor.click).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
 });
 
 it("does not send cancellation before the server acknowledges an export generation", async () => {
   let respond!: (response: Response) => void;
   fetchMock.mockImplementationOnce(() => new Promise((resolve) => (respond = resolve))).mockResolvedValueOnce(Response.json({ cancelled: true }));
   const completion = startTableExport({ exportId: "accepted" } as never, vi.fn());
-  open();
   const cancellation = cancelTableExport("accepted");
   expect(fetchMock).toHaveBeenCalledOnce();
 
@@ -97,14 +90,12 @@ it("rejects a start response without a generation and leaves the download unclai
   fetchMock.mockResolvedValueOnce(Response.json({ exportId: "missing" }));
   const progress = vi.fn();
   const completion = startTableExport({ exportId: "missing" } as never, progress);
-  open();
   const cancellation = cancelTableExport("missing");
-  done("missing", "stale");
 
   await expect(completion).rejects.toThrow("did not return a task generation");
   await cancellation;
   expect(fetchMock).toHaveBeenCalledOnce();
   expect(progress).not.toHaveBeenCalled();
   expect(anchor.click).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
 });

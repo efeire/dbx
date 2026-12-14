@@ -949,7 +949,7 @@ describe("ConnectionDialog deep-link edit confirmation", () => {
     expect(backend.saveConnections).toHaveBeenCalledOnce();
     const persisted = vi.mocked(backend.saveConnections).mock.calls[0][0][0];
     expect(vi.mocked(backend.saveConnections).mock.calls[0][0].map((config) => config.id)).toEqual([saved.id]);
-    const untouchedInStore = actualStore.getConfig(untouched.id)!;
+    const persistedUntouched = actualStore.getConfig(untouched.id)!;
     expect(persisted.name).toBe("Renamed JDBC");
     expect(persisted.production_badge_scope).toBeUndefined();
     expect(persisted.host).toBe("db.example.test");
@@ -957,7 +957,7 @@ describe("ConnectionDialog deep-link edit confirmation", () => {
     expect(persisted.connection_string).toBe(saved.connection_string);
     expect(persisted.password).toBe(saved.password);
     expect(persisted.show_database_links).toBe(showDatabaseLinks);
-    expect(untouchedInStore).toMatchObject({
+    expect(persistedUntouched).toMatchObject({
       id: untouched.id,
       db_type: untouched.db_type,
       driver_profile: untouched.driver_profile,
@@ -969,7 +969,7 @@ describe("ConnectionDialog deep-link edit confirmation", () => {
       jdbc_driver_class: untouched.jdbc_driver_class,
       jdbc_driver_paths: untouched.jdbc_driver_paths,
     });
-    expect(untouchedInStore.show_database_links).toBeUndefined();
+    expect(persistedUntouched.show_database_links).toBeUndefined();
   });
 
   it.each([

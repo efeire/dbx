@@ -549,8 +549,7 @@ export function sourceStatementTooltip(statement: string | undefined, maxLength 
   return singleLine.length > maxLength ? `${singleLine.slice(0, maxLength)}…` : singleLine;
 }
 
-export function resultSqlForGrid(tab: Pick<QueryTab, "result" | "resultBaseSql" | "resultSqlRecovery" | "lastExecutedSql" | "sql">): string {
-  if (tab.resultSqlRecovery) return "";
+export function resultSqlForGrid(tab: Pick<QueryTab, "result" | "resultBaseSql" | "lastExecutedSql" | "sql">): string {
   return tab.result?.sourceStatement || tab.resultBaseSql || tab.lastExecutedSql || tab.sql;
 }
 
@@ -679,12 +678,11 @@ export function statementExecutionMarkers(
     });
 }
 
-export function queryResultBaseSql(tab: Parameters<typeof resultSqlForGrid>[0]): string {
+export function queryResultBaseSql(tab: Pick<QueryTab, "result" | "resultBaseSql" | "lastExecutedSql" | "sql">): string {
   return resultSqlForGrid(tab);
 }
 
-export function queryResultExecutionSql(tab: Parameters<typeof resultSqlForGrid>[0] & Pick<QueryTab, "resultSortedSql">): string {
-  if (tab.resultSqlRecovery) return "";
+export function queryResultExecutionSql(tab: Pick<QueryTab, "result" | "resultBaseSql" | "resultSortedSql" | "lastExecutedSql" | "sql">): string {
   return tab.resultSortedSql || resultSqlForGrid(tab);
 }
 
@@ -778,6 +776,11 @@ export function resultGridColumnWidthCacheKey(tab: Pick<QueryTab, "id"> & Partia
 
 export function resultGridInstanceKey(tab: Pick<QueryTab, "id" | "activeResultRunId" | "activeResultIndex" | "resultGridRevision">): string {
   return `${resultGridCacheKey(tab)}-${tab.resultGridRevision ?? "initial"}`;
+}
+
+export function resultGroupGridInstanceKeys(tab: Pick<QueryTab, "id" | "activeResultRunId" | "activeResultIndex" | "resultGridRevision" | "results">): string[] {
+  if (!tab.results?.length) return [resultGridInstanceKey(tab)];
+  return Array.from({ length: tab.results.length }, (_, activeResultIndex) => resultGridInstanceKey({ ...tab, activeResultIndex }));
 }
 
 export function nextExecutionSummaryView(currentView: OutputView, canShowResult: boolean): OutputView {

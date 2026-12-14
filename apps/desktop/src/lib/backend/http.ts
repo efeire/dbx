@@ -182,7 +182,7 @@ import type {
   SshAgentIdentity,
   TunnelProfile,
 } from "@/types/database";
-import type { DetachedTabHandoff, DetachedTabHandoffVersion } from "@/lib/app/detachedTabHandoff";
+import type { DetachedTabHandoff } from "@/lib/app/detachedTabHandoff";
 import { normalizeRustMongoCommand, type MongoCommand } from "@/lib/mongo/mongoShellCommand";
 import type { MongoBulkWriteResult } from "@/lib/mongo/mongoShellCommand";
 import { BackendErrorException, type BackendError } from "@/lib/backend/errorUtils";
@@ -352,7 +352,7 @@ import type {
 import type { BuildTableSelectSqlOptions } from "@/lib/table/tableSelectSql";
 import type { DatabaseSearchSql, DatabaseSearchSqlOptions, SearchResultWhereOptions } from "@/lib/database/databaseSearch";
 import type { DatabaseStructureSearchSql, DatabaseStructureSearchSqlOptions } from "@/lib/database/databaseStructureSearch";
-import type { BuildEditableObjectSourceSqlInput, BuildRoutineRenameObjectSourceInput, FingerprintOracleRoutineObjectSourceInput, RewriteOracleRoutineReferencesInput, ValidateOracleExecutableObjectSourceInput } from "@/lib/table/objectSourceEditor";
+import type { BuildEditableObjectSourceSqlInput, BuildRoutineRenameObjectSourceInput, FingerprintOracleRoutineObjectSourceInput, NewObjectSourceStatements, RewriteOracleRoutineReferencesInput, ValidateOracleExecutableObjectSourceInput } from "@/lib/table/objectSourceEditor";
 import type { OracleTriggerSqlInput, PreparedOracleTriggerSql } from "@/lib/database/oracleTriggerSql";
 import type { OracleTableReferenceRewriteInput, OracleViewRenameSource, OracleViewRenameSourceInput, OracleViewRenameSourceReview } from "@/types/database";
 import type { BuildViewDdlInput } from "@/lib/table/viewDdl";
@@ -446,7 +446,7 @@ import type {
 import { safeLocalStorageGet, safeLocalStorageSet } from "@/lib/backend/safeStorage";
 import { appendDebugLog, isDebugLoggingEnabled } from "@/lib/backend/debugLog";
 import { collectBrowserSupportInfo } from "@/lib/app/supportInfo";
-import { normalizeConnectionConnectResult, normalizeConnectionTestResult } from "@/lib/connection/connectionDatabaseInfo";
+import { normalizeConnectionTestResult } from "@/lib/connection/connectionDatabaseInfo";
 import type { AnnotationFile, SchemaSnapshot } from "@/docs/types";
 import { uuid } from "@/lib/common/utils";
 
@@ -642,45 +642,12 @@ export async function salesforceCurrentUser(connectionId: string): Promise<Sales
   return get(`/api/salesforce/current-user?${qs({ connection_id: connectionId })}`);
 }
 
-async function postWebConnectionAttempt<T>(path: string, body: unknown): Promise<T | undefined> {
-  const response = await fetch(apiUrl(path), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (response.status === 404) return undefined;
-  if (!response.ok) throw await backendResponseError(response);
-  return response.json();
+export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {
+  return post("/api/connection/connect", { config, clientAttempt });
 }
 
-export async function reserveWebConnectionAttempt(connectionId: string): Promise<string | undefined> {
-  const attempt = await postWebConnectionAttempt<unknown>("/api/connection/reserve-web-attempt", { connectionId });
-  if (attempt === undefined) return;
-  if (typeof attempt !== "string" || !attempt) throw new Error("Invalid Web connection attempt");
-  return attempt;
-}
-
-export function webConnectionAttemptStatus(connectionId: string): Promise<{ open: boolean; attempt?: string } | undefined> {
-  return postWebConnectionAttempt("/api/connection/web-attempt-status", { connectionId });
-}
-
-export async function closeWebConnectionAttempt(connectionId: string, attempt: string, forgetSessionCredential: boolean): Promise<boolean> {
-  return (await postWebConnectionAttempt<boolean>("/api/connection/close-web-attempt", { connectionId, attempt, forgetSessionCredential })) === true;
-}
-
-export async function connectDb(config: ConnectionConfig, clientAttempt?: number, _automatic?: boolean, webAttempt?: string): Promise<string> {
-  return post("/api/connection/connect", { config, clientAttempt, webAttempt });
-}
-
-export async function connectDbWithInfo(config: ConnectionConfig, clientAttempt?: number, _automatic?: boolean, webAttempt?: string): Promise<ConnectionConnectResult> {
-  const response = await fetch(apiUrl("/api/connection/connect-info"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ config, clientAttempt, webAttempt }),
-  });
-  if (response.status === 404) return { id: await connectDb(config, clientAttempt, undefined, webAttempt) };
-  if (!response.ok) throw await backendResponseError(response);
-  return normalizeConnectionConnectResult(await response.json(), config);
+export async function connectDbWithInfo(config: ConnectionConfig, clientAttempt?: number): Promise<ConnectionConnectResult> {
+  return post("/api/connection/connect-info", { config, clientAttempt });
 }
 
 export async function connectionDatabaseInfo(connectionId: string, database?: string): Promise<DatabaseConnectionInfo | undefined> {
@@ -721,8 +688,8 @@ export async function connectionFinalProxyPort(config: ConnectionConfig): Promis
   return post("/api/connection/final-proxy-port", { config });
 }
 
-export async function disconnectDb(connectionId: string, clientAttempt?: number, options?: { protectTransactions?: boolean; forgetSessionPassword?: boolean; checkTransactionsOnly?: boolean }): Promise<void> {
-  return post("/api/connection/disconnect", { connectionId, clientAttempt, ...options });
+export async function disconnectDb(connectionId: string, clientAttempt?: number): Promise<void> {
+  return post("/api/connection/disconnect", { connectionId, clientAttempt });
 }
 
 export async function sessionCredentialStatus(connectionId: string): Promise<boolean> {
@@ -764,17 +731,17 @@ export async function connectionIdentifierQuote(connectionId: string, database?:
   return quote ?? undefined;
 }
 
-export async function closeDatabaseConnection(connectionId: string, database: string, options?: { checkTransactionsOnly: boolean }): Promise<boolean> {
-  return post("/api/connection/close-database", { connectionId, database, ...options });
+export async function closeDatabaseConnection(connectionId: string, database: string): Promise<boolean> {
+  return post("/api/connection/close-database", { connectionId, database });
 }
 
-export async function saveConnections(configs: ConnectionConfig[], removedIds: string[] = [], options?: import("@/types/database").ConnectionSaveOptions): Promise<import("@/types/database").ConnectionSaveResult> {
+export async function saveConnections(configs: ConnectionConfig[], removedIds: string[] = []): Promise<void> {
   // Saving upserts; ids this client deleted are sent explicitly so that a
   // stale local list can never drop connections another client created.
   if (removedIds.length) {
-    return post("/api/connection/save", { configs, removedIds, options });
+    return post("/api/connection/save", { configs, removedIds });
   }
-  return post("/api/connection/save", { configs, options });
+  return post("/api/connection/save", { configs });
 }
 
 export async function loadConnections(legacySidebarShowUserAdmin?: boolean): Promise<ConnectionConfig[]> {
@@ -1065,18 +1032,7 @@ export async function clearPluginObservationInterest(_ownerId: string): Promise<
  * The SSE payload matches the `ConnectionLivenessMessage` emitted by the desktop shell.
  */
 export async function subscribeConnectionLiveness(onEvent: (event: ConnectionLivenessMessage) => void): Promise<() => void> {
-  onEvent({ kind: "transport_lost" });
-  const unsubscribe = subscribeWebAppEvent("connection-liveness", (data) => onEvent(JSON.parse(data) as ConnectionLivenessMessage), {
-    onOpen: () => onEvent({ kind: "transport_ready" }),
-    onError: () => onEvent({ kind: "transport_lost" }),
-  });
-  let subscribed = true;
-  return () => {
-    if (!subscribed) return;
-    subscribed = false;
-    unsubscribe();
-    onEvent({ kind: "transport_lost" });
-  };
+  return subscribeWebAppEvent("connection-liveness", (data) => onEvent(JSON.parse(data) as ConnectionLivenessMessage));
 }
 
 /**
@@ -1909,7 +1865,6 @@ export async function executeMulti(
     preserveExplicitTransaction?: boolean;
     /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
     reportCompilationErrors?: boolean;
-    passwordChangeReceipt?: string;
   },
 ): Promise<QueryResult[]> {
   return postQueryWithDiagnostics(
@@ -2083,13 +2038,12 @@ export async function executeBatch(connectionId: string, database: string, state
   });
 }
 
-export async function executeScript(connectionId: string, database: string, sql: string, schema?: string, timeoutSecs?: number): Promise<QueryResult> {
+export async function executeScript(connectionId: string, database: string, sql: string, schema?: string): Promise<QueryResult> {
   return post("/api/query/execute-script", {
     connectionId,
     database,
     sql,
     schema,
-    timeoutSecs,
   });
 }
 
@@ -2103,7 +2057,7 @@ export async function executeScriptWith2pc(connectionId: string, database: strin
   });
 }
 
-export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[], timeoutSecs?: number): Promise<QueryResult> {
+export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
   return post("/api/query/execute-in-transaction", {
     connectionId,
     database,
@@ -2111,7 +2065,6 @@ export async function executeInTransaction(connectionId: string, database: strin
     schema,
     catalog,
     boundStatements,
-    timeoutSecs,
   });
 }
 
@@ -2367,6 +2320,12 @@ export async function buildCopyTableDataSql(options: CopyTableDataSqlOptions): P
 
 export async function buildExecutableObjectSourceStatements(input: BuildEditableObjectSourceSqlInput): Promise<string[]> {
   return post("/api/query/build-executable-object-source-statements", {
+    input,
+  });
+}
+
+export async function buildNewObjectSourceStatements(input: BuildEditableObjectSourceSqlInput): Promise<NewObjectSourceStatements> {
+  return post("/api/query/build-new-object-source-statements", {
     input,
   });
 }
@@ -3025,13 +2984,7 @@ export async function listDetachedTabHandoffs(): Promise<DetachedTabHandoff[]> {
   return [];
 }
 
-export async function deleteDetachedTabHandoff(_tabId: string, _expected?: DetachedTabHandoffVersion, _orphan = false): Promise<boolean> {
-  return false;
-}
-
-export async function clearDetachedHandoffTransaction(_expected: DetachedTabHandoff): Promise<boolean> {
-  return false;
-}
+export async function deleteDetachedTabHandoff(_tabId: string): Promise<void> {}
 
 export async function approveDetachedWindowClose(): Promise<void> {}
 
@@ -3819,8 +3772,7 @@ export async function importTableFile(request: TableImportRequest, onProgress: (
 }
 
 export async function cancelTableImport(importId: string): Promise<boolean> {
-  const result = await post<{ cancelled: boolean }>("/api/import/cancel", { importId });
-  return result.cancelled === true;
+  return post("/api/import/cancel", { importId });
 }
 
 export async function releaseTableImportSource(sourceRef: string): Promise<boolean> {
@@ -4152,102 +4104,67 @@ export async function recordDatabaseExportDestination(_directory: string): Promi
 type WebDataExportKind = "table" | "query-result";
 type WebDataExportProgress = TableExportProgress & { generation?: string };
 type WebDataExportAccepted = { generation: string };
-const activeWebDataExports = new Map<string, { accepted: Promise<WebDataExportAccepted | false>; cancelBeforeStart: () => boolean }>();
+const activeWebDataExports = new Map<string, Promise<WebDataExportAccepted>>();
 
-function startWebDataExport(kind: WebDataExportKind, request: TableExportRequest | QueryResultExportRequest, onProgress: (progress: TableExportProgress) => void): Promise<TableExportProgress> {
+async function startWebDataExport(kind: WebDataExportKind, request: TableExportRequest | QueryResultExportRequest, onProgress: (progress: TableExportProgress) => void): Promise<TableExportProgress> {
   const base = `/api/export/${kind}`;
   const id = encodeURIComponent(request.exportId);
   const key = `${base}/${id}`;
   if (activeWebDataExports.has(key)) return Promise.reject(new Error("An export with this ID is already running"));
 
-  return new Promise((resolve, reject) => {
-    let invoked = false;
-    let generation: string | undefined;
-    let settled = false;
-    let buffered: WebDataExportProgress | undefined;
-    let acknowledge: (accepted: WebDataExportAccepted | false) => void = () => {};
-    const startResponse = new Promise<WebDataExportAccepted | false>((resolve) => (acknowledge = resolve));
-    const eventSource = new EventSource(apiUrl(`${base}/progress/${id}`));
-
-    const finish = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      activeWebDataExports.delete(key);
-      eventSource.close();
-      callback();
-    };
-
-    const receiveProgress = (progress: WebDataExportProgress) => {
-      if (settled || progress.exportId !== request.exportId) return;
-      if (generation && progress.generation !== generation) return;
-      onProgress(progress);
-      if (progress.status === "Done" || progress.status === "Error" || progress.status === "Cancelled") {
-        if (progress.status === "Error") {
-          finish(() => reject(new Error(progress.errorMessage || "Export failed")));
-        } else if (progress.status === "Done") {
-          const completedGeneration = progress.generation;
-          if (!completedGeneration) return;
-          finish(() => {
-            const download = document.createElement("a");
-            download.href = apiUrl(`${base}/download/${id}?generation=${encodeURIComponent(completedGeneration)}`);
-            download.click();
-            resolve(progress);
-          });
-        } else {
-          finish(() => resolve(progress));
-        }
-      }
-    };
-
-    activeWebDataExports.set(key, {
-      accepted: startResponse,
-      cancelBeforeStart: () => {
-        if (invoked) return false;
-        acknowledge(false);
-        receiveProgress({ exportId: request.exportId, tableName: "", rowsExported: 0, totalRows: null, status: "Cancelled" });
-        return true;
-      },
-    });
-
-    eventSource.onopen = () => {
-      if (invoked || settled) return;
-      invoked = true;
-      post<WebDataExportAccepted>(base, { request }).then(
-        (response) => {
-          if (typeof response?.generation !== "string" || !response.generation) {
-            acknowledge(false);
-            finish(() => reject(new Error("Export start did not return a task generation")));
-            return;
-          }
-          generation = response.generation;
-          acknowledge(response);
-          if (buffered) receiveProgress(buffered);
-        },
-        (error) => {
-          acknowledge(false);
-          finish(() => reject(error));
-        },
-      );
-    };
-
-    eventSource.onmessage = (event) => {
-      const progress: WebDataExportProgress = JSON.parse(event.data);
-      if (generation) receiveProgress(progress);
-      else buffered = progress;
-    };
-
-    eventSource.onerror = () => {
-      if (!invoked) acknowledge(false);
-      finish(() => reject(new Error("Export progress connection lost")));
-    };
+  // Proxies can buffer the SSE headers until the first event. Start the job
+  // first and rely on the server replaying the latest progress, even for tiny exports.
+  const accepted = post<WebDataExportAccepted>(base, { request }).then((response) => {
+    if (typeof response?.generation !== "string" || !response.generation) throw new Error("Export start did not return a task generation");
+    return response;
   });
+  activeWebDataExports.set(key, accepted);
+
+  try {
+    const { generation } = await accepted;
+    return await new Promise<TableExportProgress>((resolve, reject) => {
+      let settled = false;
+      const eventSource = new EventSource(apiUrl(`${base}/progress/${id}`));
+
+      const finish = (callback: () => void) => {
+        if (settled) return;
+        settled = true;
+        eventSource.close();
+        callback();
+      };
+
+      eventSource.onmessage = (event) => {
+        const progress: WebDataExportProgress = JSON.parse(event.data);
+        if (settled || progress.exportId !== request.exportId) return;
+        if (progress.generation !== generation) return;
+        onProgress(progress);
+        if (progress.status === "Done" || progress.status === "Error" || progress.status === "Cancelled") {
+          if (progress.status === "Error") {
+            finish(() => reject(new Error(progress.errorMessage || "Export failed")));
+          } else if (progress.status === "Done") {
+            finish(() => {
+              const download = document.createElement("a");
+              download.href = apiUrl(`${base}/download/${id}?generation=${encodeURIComponent(generation)}`);
+              download.click();
+              resolve(progress);
+            });
+          } else {
+            finish(() => resolve(progress));
+          }
+        }
+      };
+      eventSource.onerror = () => finish(() => reject(new Error("Export progress connection lost")));
+    });
+  } finally {
+    activeWebDataExports.delete(key);
+  }
 }
 
 async function cancelWebDataExport(kind: WebDataExportKind, exportId: string): Promise<void> {
   const base = `/api/export/${kind}`;
   const operation = activeWebDataExports.get(`${base}/${encodeURIComponent(exportId)}`);
-  if (!operation || operation.cancelBeforeStart()) return;
-  const accepted = await operation.accepted;
+  if (!operation) return;
+  const accepted = await operation.catch(() => null);
   if (!accepted) return;
   return post(`${base}/cancel`, { exportId, generation: accepted.generation });
 }
@@ -5873,7 +5790,7 @@ export async function mongoInsertDocument(connectionId: string, database: string
   return documentInsertDocument(connectionId, database, collection, docJson, routing);
 }
 
-export async function documentInsertDocument(connectionId: string, database: string, collection: string, docJson: string, routing?: string, preserveBsonTypes?: boolean, mongoWriteSource?: string): Promise<string> {
+export async function documentInsertDocument(connectionId: string, database: string, collection: string, docJson: string, routing?: string, preserveBsonTypes?: boolean): Promise<string> {
   return post("/api/document-store/insert-document", {
     connectionId,
     database,
@@ -5881,7 +5798,6 @@ export async function documentInsertDocument(connectionId: string, database: str
     docJson,
     routing,
     preserveBsonTypes,
-    mongoWriteSource,
   });
 }
 
@@ -5894,11 +5810,11 @@ export async function mongoInsertDocuments(connectionId: string, database: strin
   });
 }
 
-export async function mongoUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string, mongoWriteSource?: string): Promise<number> {
-  return documentUpdateDocument(connectionId, database, collection, id, docJson, routing, mongoWriteSource);
+export async function mongoUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string): Promise<number> {
+  return documentUpdateDocument(connectionId, database, collection, id, docJson, routing);
 }
 
-export async function documentUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string, mongoWriteSource?: string): Promise<number> {
+export async function documentUpdateDocument(connectionId: string, database: string, collection: string, id: string, docJson: string, routing?: string): Promise<number> {
   return post("/api/document-store/update-document", {
     connectionId,
     database,
@@ -5906,7 +5822,6 @@ export async function documentUpdateDocument(connectionId: string, database: str
     id,
     docJson,
     routing,
-    mongoWriteSource,
   });
 }
 
@@ -5959,11 +5874,11 @@ export async function mongoUpdateDocuments(connectionId: string, database: strin
   });
 }
 
-export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, mongoWriteSource?: string): Promise<number> {
-  return documentDeleteDocument(connectionId, database, collection, id, routing, undefined, mongoWriteSource);
+export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string): Promise<number> {
+  return documentDeleteDocument(connectionId, database, collection, id, routing);
 }
 
-export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, documentType?: string, mongoWriteSource?: string): Promise<number> {
+export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, documentType?: string): Promise<number> {
   return post("/api/document-store/delete-document", {
     connectionId,
     database,
@@ -5971,7 +5886,6 @@ export async function documentDeleteDocument(connectionId: string, database: str
     id,
     routing,
     documentType,
-    mongoWriteSource,
   });
 }
 

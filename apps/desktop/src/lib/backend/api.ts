@@ -88,15 +88,6 @@ export const salesforceOauthPasswordLogin = forward("salesforceOauthPasswordLogi
 export const salesforceCurrentUser = forward("salesforceCurrentUser");
 export const connectDb = forward("connectDb");
 export const connectDbWithInfo = forward("connectDbWithInfo");
-export async function reserveWebConnectionAttempt(connectionId: string): Promise<string | undefined> {
-  return (await import("@/lib/backend/http")).reserveWebConnectionAttempt(connectionId);
-}
-export async function webConnectionAttemptStatus(connectionId: string): Promise<{ open: boolean; attempt?: string } | undefined> {
-  return (await import("@/lib/backend/http")).webConnectionAttemptStatus(connectionId);
-}
-export async function closeWebConnectionAttempt(connectionId: string, attempt: string, forgetSessionCredential: boolean): Promise<boolean> {
-  return (await import("@/lib/backend/http")).closeWebConnectionAttempt(connectionId, attempt, forgetSessionCredential);
-}
 export const connectionDatabaseInfo = forward("connectionDatabaseInfo");
 export const saveConnectionDatabaseInfo = forward("saveConnectionDatabaseInfo");
 export const capturePostgresSchemaRenameTarget = forward("capturePostgresSchemaRenameTarget");
@@ -393,6 +384,7 @@ export const buildDropSchemaSql = forward("buildDropSchemaSql");
 export const buildDuplicateTableStructureSql = forward("buildDuplicateTableStructureSql");
 export const buildCopyTableDataSql = forward("buildCopyTableDataSql");
 export const buildExecutableObjectSourceStatements = forward("buildExecutableObjectSourceStatements");
+export const buildNewObjectSourceStatements = forward("buildNewObjectSourceStatements");
 export const validateOracleExecutableObjectSource = forward("validateOracleExecutableObjectSource");
 export const prepareOracleTriggerSql = forward("prepareOracleTriggerSql");
 export const fingerprintOracleRoutineObjectSource = forward("fingerprintOracleRoutineObjectSource");
@@ -504,7 +496,6 @@ export const saveDetachedTabHandoff = forward("saveDetachedTabHandoff");
 export const loadDetachedTabHandoff = forward("loadDetachedTabHandoff");
 export const listDetachedTabHandoffs = forward("listDetachedTabHandoffs");
 export const deleteDetachedTabHandoff = forward("deleteDetachedTabHandoff");
-export const clearDetachedHandoffTransaction = forward("clearDetachedHandoffTransaction");
 export const approveDetachedWindowClose = forward("approveDetachedWindowClose");
 export const loadSavedSqlEditorPositions = forward("loadSavedSqlEditorPositions");
 export const loadSqlDocumentBookmarks = forward("loadSqlDocumentBookmarks");

@@ -26,12 +26,11 @@ function desktopSettingsStorage(saved: Record<string, unknown>) {
 
 describe("new menu preferences and discarded legacy settings", () => {
   it("initializes both fresh and legacy installations with the new defaults", async () => {
-    for (const input of [null, { ...DEFAULT_EDITOR_SETTINGS, fontSize: 18, sidebarMenuLayout: "full", sidebarMenuPinnedActions: { table: ["contextMenu.dropTable"] } }]) {
+    for (const input of [null, { ...DEFAULT_EDITOR_SETTINGS, sidebarMenuLayout: "full", sidebarMenuPinnedActions: { table: ["contextMenu.dropTable"] } }]) {
       setActivePinia(createPinia());
       backend.loadEditorSettings.mockResolvedValue(input);
       const store = useSettingsStore();
       await store.initEditorSettings();
-      if (input) expect(store.editorSettings.fontSize).toBe(18);
       expect(store.editorSettings.navigationMenuCustomization).toEqual(emptyMenuCustomization().navigation);
       expect(store.editorSettings.sqlEditorMenuCustomization).toEqual(emptyMenuCustomization().editor);
     }

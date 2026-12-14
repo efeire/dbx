@@ -900,6 +900,7 @@ const tableCompletionSchemaQualificationDescription = computed(() => {
   return t(key);
 });
 const editInsertSpaceAfterCompletion = ref(settingsStore.editorSettings.insertSpaceAfterCompletion);
+const editSnippetCompletionSingleLine = ref(settingsStore.editorSettings.snippetCompletionSingleLine);
 const editSqlServerSpaceConfirmsCompletion = ref(settingsStore.editorSettings.sqlServerSpaceConfirmsCompletion);
 const editFunctionCompletionIncludeParams = ref(settingsStore.editorSettings.functionCompletionIncludeParams);
 const editSequenceCompletionEnabled = ref(settingsStore.editorSettings.sequenceCompletionEnabled);
@@ -929,6 +930,7 @@ const completionTriggerModeDescription = computed(() => {
 const editWordWrap = ref(settingsStore.editorSettings.wordWrap);
 const editShowWhitespace = ref(settingsStore.editorSettings.showWhitespace);
 const editDdlOpenMode = ref<EditorSettings["ddlOpenMode"]>(settingsStore.editorSettings.ddlOpenMode);
+const editDdlDisplayMode = ref<EditorSettings["ddlDisplayMode"]>(settingsStore.editorSettings.ddlDisplayMode);
 const editVimModeEnabled = ref(settingsStore.editorSettings.vimModeEnabled);
 const editCaretBrowsingEnabled = ref(settingsStore.editorSettings.caretBrowsingEnabled);
 const editDoubleClickStringSelectionMode = ref<EditorSettings["doubleClickStringSelectionMode"]>(settingsStore.editorSettings.doubleClickStringSelectionMode);
@@ -937,7 +939,6 @@ const editRestoreSqlFromSourcePasteEnabled = ref(settingsStore.editorSettings.re
 const editSqlSemanticDiagnosticsMode = ref<SqlSemanticDiagnosticsMode>(settingsStore.editorSettings.sqlSemanticDiagnosticsMode);
 const editSqlSemanticDiagnosticsEnabled = ref(settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled);
 const editConfirmDangerousSqlExecution = ref(settingsStore.editorSettings.confirmDangerousSqlExecution);
-const editConfirmFullScriptExecution = ref(settingsStore.editorSettings.confirmFullScriptExecution);
 const editContinueOnErrorOnBatch = ref(settingsStore.editorSettings.continueOnErrorOnBatch);
 const editConfirmUnsavedSqlClose = ref(settingsStore.editorSettings.confirmUnsavedSqlClose);
 const editAppCloseUnsavedTabsMode = ref<AppCloseUnsavedTabsMode>(settingsStore.editorSettings.appCloseUnsavedTabsMode);
@@ -1023,6 +1024,7 @@ const editRegexMaxMatchCount = ref(settingsStore.editorSettings.regexMaxMatchCou
 const editAutoCalculateTotalRows = ref(settingsStore.editorSettings.autoCalculateTotalRows);
 const editFlatteningMultiLineText = ref(settingsStore.editorSettings.flatteningMultiLineText);
 const editDataGridShowWhitespace = ref(settingsStore.editorSettings.dataGridShowWhitespace);
+const editDataGridShowZeroWidthChars = ref(settingsStore.editorSettings.dataGridShowZeroWidthChars);
 const editModelGenerationTemplates = ref(settingsStore.editorSettings.modelGenerationTemplates.map((template) => ({ ...template })));
 const editHideCommonColumns = ref(settingsStore.editorSettings.hideCommonColumns);
 const editHiddenCommonColumnNames = ref(settingsStore.editorSettings.hiddenCommonColumnNames?.join("\n") ?? null);
@@ -1475,6 +1477,7 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     batchColumnSelectionEnabled: editBatchColumnSelectionEnabled.value,
     tableCompletionSchemaQualification: editTableCompletionSchemaQualification.value,
     insertSpaceAfterCompletion: editInsertSpaceAfterCompletion.value,
+    snippetCompletionSingleLine: editSnippetCompletionSingleLine.value,
     sqlServerSpaceConfirmsCompletion: editSqlServerSpaceConfirmsCompletion.value,
     functionCompletionIncludeParams: editFunctionCompletionIncludeParams.value,
     sequenceCompletionEnabled: editSequenceCompletionEnabled.value,
@@ -1488,6 +1491,7 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     wordWrap: editWordWrap.value,
     showWhitespace: editShowWhitespace.value,
     ddlOpenMode: editDdlOpenMode.value,
+    ddlDisplayMode: editDdlDisplayMode.value,
     vimModeEnabled: editVimModeEnabled.value,
     caretBrowsingEnabled: editCaretBrowsingEnabled.value,
     doubleClickStringSelectionMode: editDoubleClickStringSelectionMode.value,
@@ -1495,7 +1499,6 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     restoreSqlFromSourcePasteEnabled: editRestoreSqlFromSourcePasteEnabled.value,
     sqlSemanticDiagnosticsMode: editSqlSemanticDiagnosticsMode.value,
     confirmDangerousSqlExecution: editConfirmDangerousSqlExecution.value,
-    confirmFullScriptExecution: editConfirmFullScriptExecution.value,
     continueOnErrorOnBatch: editContinueOnErrorOnBatch.value,
     confirmUnsavedSqlClose: editConfirmUnsavedSqlClose.value,
     appCloseUnsavedTabsMode: editAppCloseUnsavedTabsMode.value,
@@ -1555,6 +1558,7 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     dataGridResultBackground: editDataGridResultBackground.value,
     flatteningMultiLineText: editFlatteningMultiLineText.value,
     dataGridShowWhitespace: editDataGridShowWhitespace.value,
+    dataGridShowZeroWidthChars: editDataGridShowZeroWidthChars.value,
     modelGenerationTemplates: editModelGenerationTemplates.value,
     pageSize: editPageSize.value,
     tableOpenPageSize: editTableOpenPageSize.value,
@@ -1663,8 +1667,8 @@ const hasEditorDraftChanges = computed(() => editorSettingsDraftChanged(currentE
 // open. Refresh untouched draft fields so both entry points stay consistent,
 // without overwriting an edit the user is actively making here.
 watch(
-  () => [settingsStore.editorSettings.pageSize, settingsStore.editorSettings.tableOpenPageSize] as const,
-  ([pageSize, tableOpenPageSize]) => {
+  () => [settingsStore.editorSettings.pageSize, settingsStore.editorSettings.tableOpenPageSize, settingsStore.editorSettings.queryResultMaxRows] as const,
+  ([pageSize, tableOpenPageSize, queryResultMaxRows]) => {
     if (editPageSize.value === editEditorSettingsBase.value.pageSize) {
       editPageSize.value = pageSize;
       editEditorSettingsBase.value.pageSize = pageSize;
@@ -1672,6 +1676,10 @@ watch(
     if (editTableOpenPageSize.value === editEditorSettingsBase.value.tableOpenPageSize) {
       editTableOpenPageSize.value = tableOpenPageSize;
       editEditorSettingsBase.value.tableOpenPageSize = tableOpenPageSize;
+    }
+    if (editQueryResultMaxRows.value === editEditorSettingsBase.value.queryResultMaxRows) {
+      editQueryResultMaxRows.value = queryResultMaxRows;
+      editEditorSettingsBase.value.queryResultMaxRows = queryResultMaxRows;
     }
   },
 );
@@ -2245,6 +2253,7 @@ function syncEditorSettingsDraftFromStore() {
   editBatchColumnSelectionEnabled.value = settingsStore.editorSettings.batchColumnSelectionEnabled;
   editTableCompletionSchemaQualification.value = settingsStore.editorSettings.tableCompletionSchemaQualification;
   editInsertSpaceAfterCompletion.value = settingsStore.editorSettings.insertSpaceAfterCompletion;
+  editSnippetCompletionSingleLine.value = settingsStore.editorSettings.snippetCompletionSingleLine;
   editSqlServerSpaceConfirmsCompletion.value = settingsStore.editorSettings.sqlServerSpaceConfirmsCompletion;
   editFunctionCompletionIncludeParams.value = settingsStore.editorSettings.functionCompletionIncludeParams;
   editSequenceCompletionEnabled.value = settingsStore.editorSettings.sequenceCompletionEnabled;
@@ -2258,6 +2267,7 @@ function syncEditorSettingsDraftFromStore() {
   editWordWrap.value = settingsStore.editorSettings.wordWrap;
   editShowWhitespace.value = settingsStore.editorSettings.showWhitespace;
   editDdlOpenMode.value = settingsStore.editorSettings.ddlOpenMode;
+  editDdlDisplayMode.value = settingsStore.editorSettings.ddlDisplayMode;
   editVimModeEnabled.value = settingsStore.editorSettings.vimModeEnabled;
   editCaretBrowsingEnabled.value = settingsStore.editorSettings.caretBrowsingEnabled;
   editDoubleClickStringSelectionMode.value = settingsStore.editorSettings.doubleClickStringSelectionMode;
@@ -2266,7 +2276,6 @@ function syncEditorSettingsDraftFromStore() {
   editSqlSemanticDiagnosticsMode.value = settingsStore.editorSettings.sqlSemanticDiagnosticsMode;
   editSqlSemanticDiagnosticsEnabled.value = settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled;
   editConfirmDangerousSqlExecution.value = settingsStore.editorSettings.confirmDangerousSqlExecution;
-  editConfirmFullScriptExecution.value = settingsStore.editorSettings.confirmFullScriptExecution;
   editContinueOnErrorOnBatch.value = settingsStore.editorSettings.continueOnErrorOnBatch;
   editConfirmUnsavedSqlClose.value = settingsStore.editorSettings.confirmUnsavedSqlClose;
   editAppCloseUnsavedTabsMode.value = settingsStore.editorSettings.appCloseUnsavedTabsMode;
@@ -2326,6 +2335,7 @@ function syncEditorSettingsDraftFromStore() {
   editDataGridResultBackground.value = settingsStore.editorSettings.dataGridResultBackground;
   editFlatteningMultiLineText.value = settingsStore.editorSettings.flatteningMultiLineText;
   editDataGridShowWhitespace.value = settingsStore.editorSettings.dataGridShowWhitespace;
+  editDataGridShowZeroWidthChars.value = settingsStore.editorSettings.dataGridShowZeroWidthChars;
   editModelGenerationTemplates.value = settingsStore.editorSettings.modelGenerationTemplates.map((template) => ({ ...template }));
   editPageSize.value = settingsStore.editorSettings.pageSize;
   editTableOpenPageSize.value = settingsStore.editorSettings.tableOpenPageSize;
@@ -2467,6 +2477,7 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   batchColumnSelectionEnabled: editBatchColumnSelectionEnabled,
   tableCompletionSchemaQualification: editTableCompletionSchemaQualification,
   insertSpaceAfterCompletion: editInsertSpaceAfterCompletion,
+  snippetCompletionSingleLine: editSnippetCompletionSingleLine,
   sqlServerSpaceConfirmsCompletion: editSqlServerSpaceConfirmsCompletion,
   functionCompletionIncludeParams: editFunctionCompletionIncludeParams,
   sequenceCompletionEnabled: editSequenceCompletionEnabled,
@@ -2477,6 +2488,7 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   wordWrap: editWordWrap,
   showWhitespace: editShowWhitespace,
   ddlOpenMode: editDdlOpenMode,
+  ddlDisplayMode: editDdlDisplayMode,
   vimModeEnabled: editVimModeEnabled,
   caretBrowsingEnabled: editCaretBrowsingEnabled,
   doubleClickStringSelectionMode: editDoubleClickStringSelectionMode,
@@ -2484,7 +2496,6 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   restoreSqlFromSourcePasteEnabled: editRestoreSqlFromSourcePasteEnabled,
   sqlSemanticDiagnosticsMode: editSqlSemanticDiagnosticsMode,
   confirmDangerousSqlExecution: editConfirmDangerousSqlExecution,
-  confirmFullScriptExecution: editConfirmFullScriptExecution,
   confirmUnsavedSqlClose: editConfirmUnsavedSqlClose,
   appCloseUnsavedTabsMode: editAppCloseUnsavedTabsMode,
   savedSqlOpenTargetMode: editSavedSqlOpenTargetMode,
@@ -2554,6 +2565,7 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   autoCalculateTotalRows: editAutoCalculateTotalRows,
   flatteningMultiLineText: editFlatteningMultiLineText,
   dataGridShowWhitespace: editDataGridShowWhitespace,
+  dataGridShowZeroWidthChars: editDataGridShowZeroWidthChars,
   shortcuts: editShortcuts,
   sqlFormatter: editSqlFormatter,
   sidebarActivation: editSidebarActivation,
@@ -3171,6 +3183,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editBatchColumnSelectionEnabled.value = DEFAULT_EDITOR_SETTINGS.batchColumnSelectionEnabled;
     editTableCompletionSchemaQualification.value = DEFAULT_EDITOR_SETTINGS.tableCompletionSchemaQualification;
     editInsertSpaceAfterCompletion.value = DEFAULT_EDITOR_SETTINGS.insertSpaceAfterCompletion;
+    editSnippetCompletionSingleLine.value = DEFAULT_EDITOR_SETTINGS.snippetCompletionSingleLine;
     editSqlServerSpaceConfirmsCompletion.value = DEFAULT_EDITOR_SETTINGS.sqlServerSpaceConfirmsCompletion;
     editFunctionCompletionIncludeParams.value = DEFAULT_EDITOR_SETTINGS.functionCompletionIncludeParams;
     editSequenceCompletionEnabled.value = DEFAULT_EDITOR_SETTINGS.sequenceCompletionEnabled;
@@ -3184,6 +3197,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editWordWrap.value = DEFAULT_EDITOR_SETTINGS.wordWrap;
     editShowWhitespace.value = DEFAULT_EDITOR_SETTINGS.showWhitespace;
     editDdlOpenMode.value = DEFAULT_EDITOR_SETTINGS.ddlOpenMode;
+    editDdlDisplayMode.value = DEFAULT_EDITOR_SETTINGS.ddlDisplayMode;
     editVimModeEnabled.value = DEFAULT_EDITOR_SETTINGS.vimModeEnabled;
     editCaretBrowsingEnabled.value = DEFAULT_EDITOR_SETTINGS.caretBrowsingEnabled;
     editDoubleClickStringSelectionMode.value = DEFAULT_EDITOR_SETTINGS.doubleClickStringSelectionMode;
@@ -3192,7 +3206,6 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSqlSemanticDiagnosticsMode.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsMode;
     editSqlSemanticDiagnosticsEnabled.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsEnabled;
     editConfirmDangerousSqlExecution.value = DEFAULT_EDITOR_SETTINGS.confirmDangerousSqlExecution;
-    editConfirmFullScriptExecution.value = DEFAULT_EDITOR_SETTINGS.confirmFullScriptExecution;
     editContinueOnErrorOnBatch.value = DEFAULT_EDITOR_SETTINGS.continueOnErrorOnBatch;
     editConfirmUnsavedSqlClose.value = DEFAULT_EDITOR_SETTINGS.confirmUnsavedSqlClose;
     editAppCloseUnsavedTabsMode.value = DEFAULT_EDITOR_SETTINGS.appCloseUnsavedTabsMode;
@@ -3327,6 +3340,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editDataGridResultBackground.value = DEFAULT_EDITOR_SETTINGS.dataGridResultBackground;
     editFlatteningMultiLineText.value = DEFAULT_EDITOR_SETTINGS.flatteningMultiLineText;
     editDataGridShowWhitespace.value = DEFAULT_EDITOR_SETTINGS.dataGridShowWhitespace;
+    editDataGridShowZeroWidthChars.value = DEFAULT_EDITOR_SETTINGS.dataGridShowZeroWidthChars;
     editModelGenerationTemplates.value = DEFAULT_EDITOR_SETTINGS.modelGenerationTemplates.map((template) => ({ ...template }));
     editPageSize.value = DEFAULT_EDITOR_SETTINGS.pageSize;
     editTableOpenPageSize.value = DEFAULT_EDITOR_SETTINGS.tableOpenPageSize;
@@ -3414,6 +3428,7 @@ function resetAllDefaults() {
   editBatchColumnSelectionEnabled.value = DEFAULT_EDITOR_SETTINGS.batchColumnSelectionEnabled;
   editTableCompletionSchemaQualification.value = DEFAULT_EDITOR_SETTINGS.tableCompletionSchemaQualification;
   editInsertSpaceAfterCompletion.value = DEFAULT_EDITOR_SETTINGS.insertSpaceAfterCompletion;
+  editSnippetCompletionSingleLine.value = DEFAULT_EDITOR_SETTINGS.snippetCompletionSingleLine;
   editSqlServerSpaceConfirmsCompletion.value = DEFAULT_EDITOR_SETTINGS.sqlServerSpaceConfirmsCompletion;
   editFunctionCompletionIncludeParams.value = DEFAULT_EDITOR_SETTINGS.functionCompletionIncludeParams;
   editSequenceCompletionEnabled.value = DEFAULT_EDITOR_SETTINGS.sequenceCompletionEnabled;
@@ -3425,6 +3440,7 @@ function resetAllDefaults() {
   editWordWrap.value = DEFAULT_EDITOR_SETTINGS.wordWrap;
   editShowWhitespace.value = DEFAULT_EDITOR_SETTINGS.showWhitespace;
   editDdlOpenMode.value = DEFAULT_EDITOR_SETTINGS.ddlOpenMode;
+  editDdlDisplayMode.value = DEFAULT_EDITOR_SETTINGS.ddlDisplayMode;
   editVimModeEnabled.value = DEFAULT_EDITOR_SETTINGS.vimModeEnabled;
   editCaretBrowsingEnabled.value = DEFAULT_EDITOR_SETTINGS.caretBrowsingEnabled;
   editDoubleClickStringSelectionMode.value = DEFAULT_EDITOR_SETTINGS.doubleClickStringSelectionMode;
@@ -3433,7 +3449,6 @@ function resetAllDefaults() {
   editSqlSemanticDiagnosticsMode.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsMode;
   editSqlSemanticDiagnosticsEnabled.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsEnabled;
   editConfirmDangerousSqlExecution.value = DEFAULT_EDITOR_SETTINGS.confirmDangerousSqlExecution;
-  editConfirmFullScriptExecution.value = DEFAULT_EDITOR_SETTINGS.confirmFullScriptExecution;
   editConfirmUnsavedSqlClose.value = DEFAULT_EDITOR_SETTINGS.confirmUnsavedSqlClose;
   editAppCloseUnsavedTabsMode.value = DEFAULT_EDITOR_SETTINGS.appCloseUnsavedTabsMode;
   editSavedSqlOpenTargetMode.value = DEFAULT_EDITOR_SETTINGS.savedSqlOpenTargetMode;
@@ -3491,6 +3506,7 @@ function resetAllDefaults() {
   editDataGridResultBackground.value = DEFAULT_EDITOR_SETTINGS.dataGridResultBackground;
   editFlatteningMultiLineText.value = DEFAULT_EDITOR_SETTINGS.flatteningMultiLineText;
   editDataGridShowWhitespace.value = DEFAULT_EDITOR_SETTINGS.dataGridShowWhitespace;
+  editDataGridShowZeroWidthChars.value = DEFAULT_EDITOR_SETTINGS.dataGridShowZeroWidthChars;
   editModelGenerationTemplates.value = DEFAULT_EDITOR_SETTINGS.modelGenerationTemplates.map((template) => ({ ...template }));
   editPageSize.value = DEFAULT_EDITOR_SETTINGS.pageSize;
   editTableOpenPageSize.value = DEFAULT_EDITOR_SETTINGS.tableOpenPageSize;
@@ -3887,6 +3903,10 @@ function setRoutineSourceOpenMode(value: "query-tab" | "dialog") {
 
 function setDdlOpenMode(value: unknown) {
   if (value === "dialog" || value === "tab") editDdlOpenMode.value = value;
+}
+
+function setDdlDisplayMode(value: unknown) {
+  if (value === "formatted" || value === "original") editDdlDisplayMode.value = value;
 }
 
 function setDoubleClickStringSelectionMode(value: unknown) {
@@ -9147,15 +9167,6 @@ onUnmounted(() => {
                   </div>
                 </TabsContent>
                 <TabsContent value="completion" class="space-y-3">
-                  <div data-settings-search-id="editor-compact-sql-completion-sources" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                  <div class="space-y-1">
-                    <Label for="editor-compact-sql-completion-sources">{{ t("settings.compactSqlCompletionSources") }}</Label>
-                    <p class="text-xs text-muted-foreground">
-                      {{ t("settings.compactSqlCompletionSourcesDescription") }}
-                    </p>
-                  </div>
-                  <Switch id="editor-compact-sql-completion-sources" v-model="editCompactSqlCompletionSources" class="mt-0.5" />
-                </div>
                   <div class="settings-row-group" data-editor-sql-completion-settings>
                     <SettingsRow data-settings-search-id="editor-completion-trigger-mode" data-editor-completion-trigger-mode :label="t('settings.completionTriggerMode')" :description="completionTriggerModeDescription"
                       ><Select :model-value="editCompletionTriggerMode" @update:model-value="onCompletionTriggerModeChange">
@@ -9195,6 +9206,34 @@ onUnmounted(() => {
                       />
                     </div>
 
+                    <div data-settings-search-id="editor-snippet-completion-single-line" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="editor-snippet-completion-single-line">{{ t("settings.snippetCompletionSingleLine") }}</Label>
+                        <p class="text-xs text-muted-foreground">
+                          {{ t("settings.snippetCompletionSingleLineDescription") }}
+                        </p>
+                      </div>
+                      <Switch id="editor-snippet-completion-single-line" v-model="editSnippetCompletionSingleLine" class="mt-0.5" />
+                    </div>
+                    <div data-settings-search-id="editor-compact-sql-completion-sources" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="editor-select-first-completion-on-open">{{ t("settings.selectFirstCompletionOnOpen") }}</Label>
+                        <p class="text-xs text-muted-foreground">
+                          {{ t("settings.selectFirstCompletionOnOpenDescription") }}
+                        </p>
+                      </div>
+                      <Switch id="editor-select-first-completion-on-open" v-model="editSelectFirstCompletionOnOpen" class="mt-0.5" />
+                    </div>
+
+                    <div data-settings-search-id="editor-compact-sql-completion-sources" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="editor-compact-sql-completion-sources">{{ t("settings.compactSqlCompletionSources") }}</Label>
+                        <p class="text-xs text-muted-foreground">
+                          {{ t("settings.compactSqlCompletionSourcesDescription") }}
+                        </p>
+                      </div>
+                      <Switch id="editor-compact-sql-completion-sources" v-model="editCompactSqlCompletionSources" class="mt-0.5" />
+                    </div>
                     <SettingsRow data-settings-search-id="editor-select-first-completion-on-open" :label="t('settings.selectFirstCompletionOnOpen')" :description="t('settings.selectFirstCompletionOnOpenDescription')" control-id="editor-select-first-completion-on-open"
                       ><Switch id="editor-select-first-completion-on-open" v-model="editSelectFirstCompletionOnOpen" class="mt-0.5"
                     /></SettingsRow>
@@ -10136,6 +10175,21 @@ onUnmounted(() => {
                         </SelectContent>
                       </Select>
                     </div>
+                    <div data-settings-search-id="editor-ddl-display-mode" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="editor-ddl-display-mode">{{ t("settings.ddlDisplayMode") }}</Label>
+                        <p class="text-xs text-muted-foreground">{{ t("settings.ddlDisplayModeDescription") }}</p>
+                      </div>
+                      <Select :model-value="editDdlDisplayMode" @update:model-value="setDdlDisplayMode">
+                        <SelectTrigger id="editor-ddl-display-mode" class="h-8 min-w-36 max-w-[13rem] shrink-0">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="formatted">{{ t("settings.ddlDisplayModeFormatted") }}</SelectItem>
+                          <SelectItem value="original">{{ t("settings.ddlDisplayModeOriginal") }}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
                     <div data-settings-search-id="editor-object-browser-auto-open-detail" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
                       <div class="space-y-1">
                         <div class="settings-field-label">
@@ -10450,10 +10504,6 @@ onUnmounted(() => {
                     </div></div
                 ></TabsContent>
                 <TabsContent value="sidebar" class="space-y-3">
-                  <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                <Label for="sidebar-show-tree-tools">{{ t("settings.sidebarShowTreeTools") }}</Label>
-                <Switch id="sidebar-show-tree-tools" v-model="editSidebarShowTreeTools" />
-              </div>
                   <div class="settings-row-group">
                     <div data-settings-search-id="navigation-object-display" class="settings-field-row space-y-2">
                       <div class="settings-field-label">
@@ -10489,6 +10539,10 @@ onUnmounted(() => {
                           </div>
                         </Button>
                       </div>
+                    </div>
+                    <div data-settings-search-id="sidebar-show-tree-tools" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <Label for="sidebar-show-tree-tools">{{ t("settings.sidebarShowTreeTools") }}</Label>
+                      <Switch id="sidebar-show-tree-tools" v-model="editSidebarShowTreeTools" />
                     </div>
                     <SettingsRow v-if="editSidebarObjectDisplay === 'simple'" :label="t('settings.sidebarSimpleHideIndexes')" control-id="sidebar-simple-hide-indexes">
                       <Switch id="sidebar-simple-hide-indexes" v-model="editSidebarSimpleHideIndexes" />
@@ -11181,48 +11235,55 @@ onUnmounted(() => {
                         </Button>
                       </div>
                     </div>
-                <div data-settings-search-id="data-grid-structural-column-colors" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                  <div class="space-y-1">
-                    <Label for="data-grid-primary-key-column-color-enabled">
-                      {{ t("settings.dataGridStructuralColumnColors") }}
-                    </Label>
-                    <p class="text-xs text-muted-foreground">
-                      {{ t("settings.dataGridStructuralColumnColorsDescription") }}
-                    </p>
-                  </div>
-                  <div class="flex flex-col items-end gap-2">
-                    <div class="flex items-center gap-2.5">
-                      <Label for="data-grid-primary-key-column-color-enabled" class="text-xs text-muted-foreground">{{ t("settings.dataGridPrimaryKeyColumnColor") }}</Label>
-                      <input
-                        v-if="editDataGridPrimaryKeyColumnColorEnabled"
-                        id="data-grid-primary-key-column-color"
-                        type="color"
-                        class="h-6 w-8 shrink-0 cursor-pointer rounded border border-border bg-transparent p-0.5"
-                        :value="editDataGridPrimaryKeyColumnColor || '#eab308'"
-                        @input="editDataGridPrimaryKeyColumnColor = ($event.target as HTMLInputElement).value"
-                      />
-                      <Button v-if="editDataGridPrimaryKeyColumnColorEnabled && editDataGridPrimaryKeyColumnColor" type="button" variant="ghost" size="sm" class="h-6 px-1 text-[11px] text-muted-foreground hover:text-foreground" @click="editDataGridPrimaryKeyColumnColor = ''">
-                        {{ t("settings.reset") }}
-                      </Button>
-                      <Switch id="data-grid-primary-key-column-color-enabled" v-model="editDataGridPrimaryKeyColumnColorEnabled" />
+                    <div data-settings-search-id="data-grid-show-zero-width-chars" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="data-grid-show-zero-width-chars">{{ t("settings.dataGridShowZeroWidthChars") }}</Label>
+                        <p class="text-xs text-muted-foreground">{{ t("settings.dataGridShowZeroWidthCharsDescription") }}</p>
+                      </div>
+                      <Switch id="data-grid-show-zero-width-chars" v-model="editDataGridShowZeroWidthChars" />
                     </div>
-                    <div class="flex items-center gap-2.5">
-                      <Label for="data-grid-not-null-column-color-enabled" class="text-xs text-muted-foreground">{{ t("settings.dataGridNotNullColumnColor") }}</Label>
-                      <input
-                        v-if="editDataGridNotNullColumnColorEnabled"
-                        id="data-grid-not-null-column-color"
-                        type="color"
-                        class="h-6 w-8 shrink-0 cursor-pointer rounded border border-border bg-transparent p-0.5"
-                        :value="editDataGridNotNullColumnColor || '#6b7280'"
-                        @input="editDataGridNotNullColumnColor = ($event.target as HTMLInputElement).value"
-                      />
-                      <Button v-if="editDataGridNotNullColumnColorEnabled && editDataGridNotNullColumnColor" type="button" variant="ghost" size="sm" class="h-6 px-1 text-[11px] text-muted-foreground hover:text-foreground" @click="editDataGridNotNullColumnColor = ''">
-                        {{ t("settings.reset") }}
-                      </Button>
-                      <Switch id="data-grid-not-null-column-color-enabled" v-model="editDataGridNotNullColumnColorEnabled" />
+                    <div data-settings-search-id="data-grid-structural-column-colors" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                      <div class="space-y-1">
+                        <Label for="data-grid-primary-key-column-color-enabled">
+                          {{ t("settings.dataGridStructuralColumnColors") }}
+                        </Label>
+                        <p class="text-xs text-muted-foreground">
+                          {{ t("settings.dataGridStructuralColumnColorsDescription") }}
+                        </p>
+                      </div>
+                      <div class="flex flex-col items-end gap-2">
+                        <div class="flex items-center gap-2.5">
+                          <Label for="data-grid-primary-key-column-color-enabled" class="text-xs text-muted-foreground">{{ t("settings.dataGridPrimaryKeyColumnColor") }}</Label>
+                          <input
+                            v-if="editDataGridPrimaryKeyColumnColorEnabled"
+                            id="data-grid-primary-key-column-color"
+                            type="color"
+                            class="h-6 w-8 shrink-0 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                            :value="editDataGridPrimaryKeyColumnColor || '#eab308'"
+                            @input="editDataGridPrimaryKeyColumnColor = ($event.target as HTMLInputElement).value"
+                          />
+                          <Button v-if="editDataGridPrimaryKeyColumnColorEnabled && editDataGridPrimaryKeyColumnColor" type="button" variant="ghost" size="sm" class="h-6 px-1 text-[11px] text-muted-foreground hover:text-foreground" @click="editDataGridPrimaryKeyColumnColor = ''">
+                            {{ t("settings.reset") }}
+                          </Button>
+                          <Switch id="data-grid-primary-key-column-color-enabled" v-model="editDataGridPrimaryKeyColumnColorEnabled" />
+                        </div>
+                        <div class="flex items-center gap-2.5">
+                          <Label for="data-grid-not-null-column-color-enabled" class="text-xs text-muted-foreground">{{ t("settings.dataGridNotNullColumnColor") }}</Label>
+                          <input
+                            v-if="editDataGridNotNullColumnColorEnabled"
+                            id="data-grid-not-null-column-color"
+                            type="color"
+                            class="h-6 w-8 shrink-0 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                            :value="editDataGridNotNullColumnColor || '#6b7280'"
+                            @input="editDataGridNotNullColumnColor = ($event.target as HTMLInputElement).value"
+                          />
+                          <Button v-if="editDataGridNotNullColumnColorEnabled && editDataGridNotNullColumnColor" type="button" variant="ghost" size="sm" class="h-6 px-1 text-[11px] text-muted-foreground hover:text-foreground" @click="editDataGridNotNullColumnColor = ''">
+                            {{ t("settings.reset") }}
+                          </Button>
+                          <Switch id="data-grid-not-null-column-color-enabled" v-model="editDataGridNotNullColumnColorEnabled" />
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
                     <div data-settings-search-id="data-grid-header-comments" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
                       <div class="space-y-1">
                         <div class="settings-field-label">

@@ -1558,10 +1558,10 @@ watch(
               <DatabaseExportCheckbox v-model="activeDrop" :disabled="!canAddDrop" :class="canAddDrop && activeDrop ? 'text-destructive' : undefined">
                 {{ t("databaseExport.dropTableIfExists") }}
               </DatabaseExportCheckbox>
-              <p v-if="isPostgresFamily && includeStructure && activeDrop && effectiveOutputOrganization === 'objects'" class="pl-5 text-[11px] text-muted-foreground">
+              <p v-if="isPostgresFamily && includeStructure && activeDrop && effectiveOutputOrganization === 'objects'" class="pl-5 text-px-11 text-muted-foreground">
                 {{ t("databaseExport.independentObjectDrop") }}
               </p>
-              <p v-else-if="isPostgresFamily && includeStructure && activeDrop && !includeObjects" class="pl-5 text-[11px] text-muted-foreground">
+              <p v-else-if="isPostgresFamily && includeStructure && activeDrop && !includeObjects" class="pl-5 text-px-11 text-muted-foreground">
                 {{ t("databaseExport.dropTableIfExistsWithoutObjects") }}
               </p>
               <DatabaseExportCheckbox v-model="activeOmitSourceSchema" :disabled="!canOutputObjectFiles">

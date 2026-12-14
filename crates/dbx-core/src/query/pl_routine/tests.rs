@@ -572,8 +572,6 @@ async fn manual_transaction_uses_original_agent_session_without_transaction_cont
         crate::connection::TransactionSession {
             mysql_data_charset: None,
             workspace_client_session_id: Some("ordinary-tab".into()),
-            agent_client_session_id: Some("ordinary-tab".into()),
-            settlement_requested: false,
             sqlserver: None,
             connection: connection.clone(),
             pool_key: fixture.pool_key.clone(),

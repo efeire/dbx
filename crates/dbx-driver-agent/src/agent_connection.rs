@@ -883,10 +883,6 @@ mod tests {
             redis_sentinel_master: String::new(),
             redis_sentinel_nodes: String::new(),
             redis_sentinel_username: String::new(),
-            redis_auth_mode: None,
-            redis_sentinel_auth_mode: None,
-            redis_password_provided: false,
-            redis_sentinel_password_provided: false,
             redis_sentinel_password: String::new(),
             redis_sentinel_tls: false,
             redis_cluster_nodes: String::new(),
@@ -1512,6 +1508,18 @@ mod tests {
         let err = agent_connect_params(&cfg, "127.0.0.1", 11521, "ORCL").unwrap_err();
 
         assert!(err.contains("single ADDRESS entry"), "{err}");
+    }
+
+    #[test]
+    fn oracle_fallback_uses_default_service_when_database_is_omitted() {
+        let cfg = config(DatabaseType::Oracle, None);
+        let retry = oracle_alternate_connect_config(&cfg, "ORA-12514: listener does not know service").unwrap();
+        let database = retry.effective_database().unwrap();
+        assert_eq!(database, "ORCL");
+        assert_eq!(
+            agent_connect_params(&retry, "127.0.0.1", 1521, database).unwrap()["connection_string"],
+            "jdbc:oracle:thin:@127.0.0.1:1521:ORCL"
+        );
     }
 
     #[test]

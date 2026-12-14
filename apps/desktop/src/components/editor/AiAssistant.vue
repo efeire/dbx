@@ -2736,7 +2736,7 @@ function selectModeActionItem(action: AiActionSelection) {
 }
 
 const { databaseOptions, loadDatabaseOptions } = useDatabaseOptions();
-const { loadSchemaOptions, getSchemaOptionsForDb, isLoadingSchemas } = useSchemaOptions();
+const { loadSchemaOptions, getSchemaOptionsForDb, getSchemaOptionsError, isLoadingSchemas } = useSchemaOptions();
 
 // Dameng presents schemas as its top-level namespace, unlike the other
 // connection types that rely on the shared database-options loader.
@@ -2906,6 +2906,14 @@ const aiSchemaOptions = computed(() => {
   const connection = boundConnection.value;
   if (!connection) return [];
   return getSchemaOptionsForDb(connection.id, aiSchemaDatabaseKey.value);
+});
+
+// A refresh that fails keeps the previous list on screen (#16628), so the picker
+// has to say that the list it shows is not the one the database just returned.
+const aiSchemaRefreshFailed = computed(() => {
+  const connection = boundConnection.value;
+  if (!connection) return false;
+  return !!getSchemaOptionsError(connection.id, aiSchemaDatabaseKey.value);
 });
 
 async function loadAiSchemas() {
@@ -3879,11 +3887,12 @@ async function openMessageMention(mention: AiMessageMention) {
   try {
     if (mention.kind === "csvFile" || mention.kind === "file" || mention.kind === "image") return;
     if (mention.kind === "sqlFile") {
-      await refreshSavedSqlEditorPositions();
-      await savedSqlStore.ensureFileContent(mention.id, (file) => {
+      const file = await savedSqlStore.ensureFileContent(mention.id);
+      if (file) {
+        await refreshSavedSqlEditorPositions();
         const tabId = queryStore.openSavedSql(file);
         connectionStore.activeConnectionId = queryStore.tabs.find((tab) => tab.id === tabId)?.connectionId ?? file.connectionId;
-      });
+      }
       return;
     }
     if (mention.kind !== "table") return;
@@ -8043,6 +8052,8 @@ async function openExternalUrl(url: string) {
                 </div>
                 <div v-if="showAiSchemaSelector" class="flex min-w-0 max-w-full flex-none items-center gap-1">
                   <Layers class="h-3 w-3 shrink-0 text-foreground/40" />
+                  <!-- The previous list survives a failed refresh (#16628), so mark it instead of pretending it is current. -->
+                  <AlertTriangle v-if="aiSchemaRefreshFailed" class="h-3 w-3 shrink-0 text-amber-500" :title="t('ai.schemaRefreshFailed')" :aria-label="t('ai.schemaRefreshFailed')" data-ai-schema-refresh-failed />
                   <SearchableSelect
                     :model-value="boundSchema || ''"
                     :options="aiSchemaOptions.length ? aiSchemaOptions : boundSchema ? [boundSchema] : []"

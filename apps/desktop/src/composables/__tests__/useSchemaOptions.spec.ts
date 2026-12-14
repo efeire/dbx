@@ -7,6 +7,7 @@ const store = vi.hoisted(() => {
 });
 vi.mock("@/stores/connectionStore", () => ({ useConnectionStore: () => ({ ...store, getConfig: () => store.config }) }));
 import { invalidateSchemaOptionsCache, loadingSchemaOptionsByKey, schemaOptionRequestGenerations, schemaOptionRequests, schemaOptionsByKey } from "@/lib/database/schemaOptionsCache";
+const listSchemas = store.readSchemas;
 
 beforeEach(() => {
   schemaOptionsByKey.value = {};
@@ -202,7 +203,8 @@ describe("useSchemaOptions sharing (#14582)", () => {
     loadingSchemaOptionsByKey.value = {};
     schemaOptionRequests.clear();
     schemaOptionRequestGenerations.clear();
-    store.readSchemas.mockReset();
+    listSchemas.mockReset();
+    store.config = { db_type: "postgres" };
   });
 
   it("shares one cache across pickers and re-reads it after invalidation", async () => {
@@ -235,26 +237,26 @@ describe("forced schema refresh after an AI target change (#16609)", () => {
     loadingSchemaOptionsByKey.value = {};
     schemaOptionRequests.clear();
     schemaOptionRequestGenerations.clear();
-    store.readSchemas.mockReset();
+    listSchemas.mockReset();
   });
 
   it("re-reads the target database instead of reusing its cached list", async () => {
     const picker = useSchemaOptions();
-    store.readSchemas.mockResolvedValueOnce(["public"]).mockResolvedValueOnce(["public", "reporting"]);
+    listSchemas.mockResolvedValueOnce(["public"]).mockResolvedValueOnce(["public", "reporting"]);
 
     await picker.loadSchemaOptions("c1", "app");
     expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual(["public"]);
 
     await picker.loadSchemaOptions("c1", "app", true);
-    expect(store.readSchemas).toHaveBeenCalledTimes(2);
-    expect(store.readSchemas).toHaveBeenLastCalledWith("c1", "app", true);
+    expect(listSchemas).toHaveBeenCalledTimes(2);
+    expect(listSchemas).toHaveBeenLastCalledWith("c1", "app", true);
     expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual(["public", "reporting"]);
   });
 
   it("does not let an older in-flight response overwrite the forced refresh", async () => {
     const picker = useSchemaOptions();
     let resolveStale: ((names: string[]) => void) | undefined;
-    store.readSchemas
+    listSchemas
       .mockImplementationOnce(
         () =>
           new Promise<string[]>((resolve) => {
@@ -264,9 +266,9 @@ describe("forced schema refresh after an AI target change (#16609)", () => {
       .mockResolvedValueOnce(["public", "reporting"]);
 
     const stale = picker.loadSchemaOptions("c1", "app");
-    await vi.waitFor(() => expect(store.readSchemas).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(listSchemas).toHaveBeenCalledTimes(1));
     const fresh = picker.loadSchemaOptions("c1", "app", true);
-    await vi.waitFor(() => expect(store.readSchemas).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(listSchemas).toHaveBeenCalledTimes(2));
 
     resolveStale?.(["public"]);
     await stale;
@@ -274,5 +276,73 @@ describe("forced schema refresh after an AI target change (#16609)", () => {
 
     expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual(["public", "reporting"]);
     expect(picker.isLoadingSchemas("c1", "app")).toBe(false);
+  });
+
+  it("keeps the previous list on screen while the forced read is in flight", async () => {
+    const picker = useSchemaOptions();
+    let resolveRefresh: ((names: string[]) => void) | undefined;
+    listSchemas.mockResolvedValueOnce(["public"]).mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+
+    await picker.loadSchemaOptions("c1", "app");
+    const refresh = picker.loadSchemaOptions("c1", "app", true);
+    await vi.waitFor(() => expect(listSchemas).toHaveBeenCalledTimes(2));
+
+    // Opening the picker no longer blanks the list until a round trip completes.
+    expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual(["public"]);
+    expect(picker.isLoadingSchemas("c1", "app")).toBe(true);
+
+    resolveRefresh?.(["public", "reporting"]);
+    await refresh;
+
+    expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual(["public", "reporting"]);
+    expect(picker.getSchemaOptionsError("c1", "app")).toBeUndefined();
+  });
+
+  it("keeps the shared list and records the failure when the forced read fails", async () => {
+    const aiPicker = useSchemaOptions();
+    const toolbar = useSchemaOptions();
+    listSchemas.mockResolvedValueOnce(["public"]).mockRejectedValueOnce(new Error("connection lost"));
+
+    await aiPicker.loadSchemaOptions("c1", "app");
+    await expect(aiPicker.loadSchemaOptions("c1", "app", true)).rejects.toThrow("connection lost");
+
+    // A stale list is still usable, and the toolbar shares the same key: neither
+    // picker may collapse to an empty state because a refresh failed.
+    expect(aiPicker.getSchemaOptionsForDb("c1", "app")).toEqual(["public"]);
+    expect(toolbar.getSchemaOptionsForDb("c1", "app")).toEqual(["public"]);
+    expect(aiPicker.getSchemaOptionsError("c1", "app")).toBeInstanceOf(Error);
+    expect(aiPicker.isLoadingSchemas("c1", "app")).toBe(false);
+
+    // The error marker is not sticky: a later successful read clears it.
+    listSchemas.mockResolvedValueOnce(["public", "reporting"]);
+    await aiPicker.loadSchemaOptions("c1", "app", true);
+    expect(aiPicker.getSchemaOptionsForDb("c1", "app")).toEqual(["public", "reporting"]);
+    expect(aiPicker.getSchemaOptionsError("c1", "app")).toBeUndefined();
+  });
+
+  it("still reports an empty list for a target that never loaded", async () => {
+    const picker = useSchemaOptions();
+    listSchemas.mockRejectedValueOnce(new Error("denied"));
+
+    await expect(picker.loadSchemaOptions("c1", "app", true)).rejects.toThrow("denied");
+
+    expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual([]);
+    expect(picker.getSchemaOptionsError("c1", "app")).toBeInstanceOf(Error);
+  });
+
+  it("still hard-drops the cache when the schemas are known to have changed", async () => {
+    const picker = useSchemaOptions();
+    listSchemas.mockResolvedValueOnce(["public"]);
+    await picker.loadSchemaOptions("c1", "app");
+
+    invalidateSchemaOptionsCache("c1", "app");
+
+    // Invalidation means "forget it", unlike a forced refresh which only re-reads.
+    expect(picker.getSchemaOptionsForDb("c1", "app")).toEqual([]);
   });
 });

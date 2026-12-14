@@ -1,6 +1,7 @@
-import type { BackendError, MysqlSessionState } from "@/lib/backend/errorUtils";
+import type { BackendError } from "@/lib/backend/errorUtils";
 import type { TransferColumnNameCase, TransferContent, TransferMode, TransferObjectKind, TransferTableNameCase } from "@/lib/backend/tauri";
 import type { SqlFormatDialect } from "@/lib/sql/sqlFormatter";
+import type { DdlDisplayMode, DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
 import type { MysqlDelimiterCommand } from "@/lib/sql/sqlStatementRanges";
 import type { MultiDbExecutionTarget, MultiDbResultRunExecution } from "@/types/sqlExecution";
 import type { DatabaseType } from "@/types/generated/databaseTypes";
@@ -151,9 +152,6 @@ export interface ConnectionConfig {
   readonly jdbc_dialect?: "oceanbase-oracle" | "oracle";
   /** Server-issued identity for a saved PostgreSQL target whose URL may be masked in Web. */
   readonly postgres_schema_rename_proof?: string;
-  /** Opaque version of the persisted target returned by the connection API. */
-  edit_revision?: string;
-  password_retirement_proof?: string;
   note?: string;
   db_type: DatabaseType;
   driver_profile?: string;
@@ -217,7 +215,7 @@ export interface ConnectionConfig {
   client_cert_path?: string;
   client_key_path?: string;
   sysdba?: boolean;
-  oracle_connection_type?: OracleConnectVariant | "tns";
+  oracle_connection_type?: "service_name" | "sid" | "descriptor_service_name" | "descriptor_sid" | "legacy_service_name" | "tns";
   /** Connection-level NLS_LANG override; empty follows the global default. */
   oracle_oci_nls_lang?: string;
   /**
@@ -229,10 +227,6 @@ export interface ConnectionConfig {
   jdbc_driver_class?: string;
   jdbc_driver_paths?: string[];
   redis_connection_mode?: "standalone" | "sentinel" | "cluster";
-  redis_auth_mode?: RedisAuthMode;
-  redis_sentinel_auth_mode?: RedisAuthMode;
-  redis_password_provided?: boolean;
-  redis_sentinel_password_provided?: boolean;
   redis_sentinel_master?: string;
   redis_sentinel_nodes?: string;
   redis_sentinel_username?: string;
@@ -312,65 +306,20 @@ export interface PostgresSchemaRenameEndpoint {
 }
 
 export interface PostgresSchemaRenamePreferences {
-  previousEditRevision?: string;
-  editRevision?: string;
   defaultSchema: string | null;
   visibleSchemas: string[] | null;
   schemaVisibility: Record<string, boolean> | null;
   migrateLegacy: boolean | null;
 }
 
-export type RedisAuthMode = "none" | "password" | "username_password";
-export interface ConnectionSaveOptions {
-  redisSessionPasswordIds?: string[];
-  oracleModeChangeIds?: string[];
-  conditions?: {
-    updates: Record<string, string | null>;
-    creates: string[];
-    deletes: Record<string, string | null>;
-    inheritance: Record<string, ConnectionTimeoutInheritance>;
-  };
-  refreshTimeoutIds?: string[];
-  refreshTimeoutValues?: Omit<ConnectionTimeoutRefresh, "id" | "edit_revision">;
-  browserLegacyTimeoutInheritance?: Record<string, { revision: string; inheritance: ConnectionTimeoutInheritance }>;
-  preparePasswordRetirement?: PasswordRetirementRequest;
-  retirePassword?: PasswordRetirementRequest;
-}
-
-export interface PasswordRetirementProof {
-  credentialRevision?: string;
-  runtimeReceipt?: string;
-  ephemeralFingerprint?: string;
-}
-
-export interface PasswordRetirementRequest {
-  id: string;
-  proof: PasswordRetirementProof;
-}
-
-export interface ConnectionTimeoutInheritance {
-  connect_timeout_inherit: boolean;
-  query_timeout_inherit: boolean;
-  write_timeout_inherit: boolean;
-  idle_disconnect_inherit: boolean;
-  keepalive_interval_inherit: boolean;
-}
-
-export type ConnectionTimeoutRefresh = Pick<ConnectionConfig, "id" | "edit_revision" | "connect_timeout_secs" | "query_timeout_secs" | "write_timeout_secs" | "idle_disconnect_secs" | "keepalive_interval_secs">;
-export type SavedOracleModes = Record<string, NonNullable<ConnectionConfig["oracle_connection_type"]> | null>;
-export type ConnectionSaveResult = SavedOracleModes | { connections: ConnectionConfig[] } | { timeouts: ConnectionTimeoutRefresh[] } | { runtimeReceipt: string } | { connection: ConnectionConfig; runtimeRetired: boolean } | null;
-
-export type OracleConnectVariant = "service_name" | "sid" | "descriptor_service_name" | "descriptor_sid" | "legacy_service_name";
-
 export interface ConnectionConnectResult {
   id: string;
-  oracleConnectVariant?: OracleConnectVariant;
+  oracleConnectVariant?: Exclude<ConnectionConfig["oracle_connection_type"], "tns">;
 }
 
 export interface ConnectionTestResult {
   message: string;
   databaseInfo?: DatabaseConnectionInfo;
-  oracleConnectVariant?: OracleConnectVariant;
 }
 
 /**
@@ -391,13 +340,7 @@ export type ConnectionLivenessFailureKind = "probe_failed" | "timed_out";
  * connection it still shows as connected — without it, a dropped `lost` would leave a
  * sidebar green indefinitely.
  */
-export type ConnectionLivenessMessage =
-  | { kind: "lost"; connectionId: string; failureKind: ConnectionLivenessFailureKind }
-  | { kind: "invalidated"; connectionId: string; generation: string }
-  | { kind: "resync" }
-  // Web uses these local signals for reconnects that do not replay missed stream messages.
-  | { kind: "transport_lost" }
-  | { kind: "transport_ready" };
+export type ConnectionLivenessMessage = { kind: "lost"; connectionId: string; failureKind: ConnectionLivenessFailureKind } | { kind: "resync" };
 
 /**
  * 后端「空闲自动断开」事件（`dbx:connection-idle-closed`）的载荷：某个连接的连接池因空闲
@@ -1948,11 +1891,10 @@ export interface QueryResult {
   /** MySQL auto-commit tab session state reported by the backend for this
    *  execution: true = the tab connection still holds a transaction the user
    *  opened explicitly (`BEGIN` / `START TRANSACTION`) and DBX kept it open;
-   *  false = the backend confirmed there is no preserved transaction.
-   *  Absent when this field cannot establish the tab's transaction state. */
+   *  false = the backend settled the connection and no such transaction is
+   *  open. Absent when the execution never observed a tab-scoped MySQL
+   *  connection, so the tab must keep its previous state. */
   auto_commit_open_transaction?: boolean;
-  /** Verified MySQL terminal states that a boolean alone cannot describe. */
-  mysql_session_state?: MysqlSessionState;
   /** MySQL auto-commit tab: the backend rolled back a transaction the user
    *  opened explicitly and left open (the tab did not opt into keeping them). */
   auto_commit_explicit_transaction_rolled_back?: true;
@@ -2129,32 +2071,6 @@ export interface QueryResultSourceColumnRef {
   tableName?: string;
 }
 
-export type ResultSqlField = "sql" | "lastExecutedSql" | "resultInputSql" | "resultExecutedSql" | "resultBaseSql" | "resultSortedSql" | "resultReplayMetadataSql" | "resultPageSql" | "resultCountSql";
-
-export interface QueryResultReplayPlan {
-  databaseType: DatabaseType;
-  targetProof?: string;
-  hiddenPrimaryKeys: { sourceName: string; alias: string }[];
-  useLargeValuePreview: boolean;
-  useAgentResultSession: boolean;
-  requestedPageLimit?: number;
-  pageLimit?: number;
-  pageOffset?: number;
-  pageProbeLimit?: number;
-  exactQueryRowBound?: number;
-  paginationRowNumberColumn?: string;
-}
-
-export interface ResultSqlRecoveryFile {
-  ownerTabId: string;
-  sqlRecoveryPath: string;
-  sqlRecoveryFingerprint: string;
-  length: number;
-}
-
-/** Unresolved result SQL by role. Null records an ambiguous legacy preview. */
-export type ResultSqlRecovery = Partial<Record<ResultSqlField, ResultSqlRecoveryFile | null>>;
-
 export interface QueryResultRun {
   id: string;
   /** Source connection retained when the editor switches to another connection. */
@@ -2194,12 +2110,6 @@ export interface QueryResultRun {
   activeResultIndex?: number;
   batchSqlExecution?: BatchSqlExecution;
   resultBaseSql?: string;
-  resultInputSql?: string;
-  resultExecutedSql?: string;
-  resultExecutionTarget?: MultiDbExecutionTarget;
-  resultReplayPlan?: QueryResultReplayPlan;
-  resultReplayMetadataSql?: string;
-  resultSqlRecovery?: ResultSqlRecovery;
   /** Fingerprint of the complete editor document when this result run started. */
   resultEditorFingerprint?: string;
   resultSortedSql?: string;
@@ -2218,6 +2128,7 @@ export interface QueryResultRun {
   resultPageOffset?: number;
   resultExecutedPageLimit?: number;
   resultExecutedPageOffset?: number;
+  resultQueryResultMaxRowsOverride?: number;
   resultCountSql?: string;
   resultTotalRowCount?: number;
   resultTotalRowCountLoading?: boolean;
@@ -2934,13 +2845,6 @@ export interface QueryTab {
   originalSql?: string;
   lastExecutedSql?: string;
   resultBaseSql?: string;
-  resultInputSql?: string;
-  resultExecutedSql?: string;
-  resultExecutionTarget?: MultiDbExecutionTarget;
-  resultReplayPlan?: QueryResultReplayPlan;
-  resultReplayMetadataSql?: string;
-  resultSqlRecovery?: ResultSqlRecovery;
-  resultSqlUnavailable?: boolean;
   /** Fingerprint of the complete editor document when the displayed result started. */
   resultEditorFingerprint?: string;
   resultSortedSql?: string;
@@ -2972,6 +2876,7 @@ export interface QueryTab {
    */
   resultExecutedPageLimit?: number;
   resultExecutedPageOffset?: number;
+  resultQueryResultMaxRowsOverride?: number;
   resultCountSql?: string;
   resultTotalRowCount?: number;
   resultTotalRowCountLoading?: boolean;
@@ -3015,7 +2920,6 @@ export interface QueryTab {
     scrollTop: number;
     scrollLeft: number;
   };
-  editorViewportUpdatedAt?: number;
   /** One-based bookmarked lines, saved with the open SQL tab. */
   editorBookmarks?: number[];
   /** Last actual document/bookmark edit; passive workspace saves preserve it. */
@@ -3026,7 +2930,6 @@ export interface QueryTab {
     anchor: number;
     head: number;
   };
-  editorSelectionUpdatedAt?: number;
   editorFolds?: SavedSqlEditorFoldSnapshot;
   /** Ephemeral request to move the cursor/scrolling to a specific line/column (e.g. global content search jump). */
   editorRevealRequest?: {
@@ -3170,6 +3073,8 @@ export interface QueryTab {
     filter?: ObjectBrowserFilter;
     searchQuery?: string;
     viewport?: ObjectBrowserViewport;
+    /** Per-tab DDL switches for the structure preview; the editor settings only seed them. */
+    ddlPreferences?: DdlTextPreferences;
   };
   /** Opened to view object source, including objects without editable source metadata. */
   sourceView?: boolean;
@@ -3190,7 +3095,15 @@ export interface QueryTab {
     objectType?: ObjectSourceKind;
     formatDialect?: SqlFormatDialect;
     displaySource?: string;
+    /** Per-tab DDL display mode (#16751); the editor settings only seed it when the tab opens. */
+    displayMode?: DdlDisplayMode;
+    /** Runtime cache of the raw DDL returned by the backend so toggling display mode never re-queries the DB. */
+    originalSource?: string;
+    /** Runtime cache of the lazily formatted DDL for this tab. */
+    formattedSource?: string;
     separateIndexes?: boolean;
+    /** Per-tab DDL switches (#16698); the editor settings only seed them when the tab opens. */
+    preferences?: DdlTextPreferences;
   };
   /**
    * 「先出 tab 再加载」的中间态：DDL 新标签已经可见，但 DDL 还在路上
@@ -3210,6 +3123,13 @@ export interface QueryTab {
     name: string;
     objectType: ObjectSourceKind;
     signature?: string;
+    /**
+     * 对象草稿：标签页来自侧边栏的「新建」模板，数据库里还没有这个对象。此时 `name`
+     * 只是模板的占位名（`new_procedure`），不代表任何已有对象——用户从没选中过它。
+     * 草稿只创建、不替换：保存只发 CREATE，运行前也不做替换准备；保存成功后
+     * `saveObjectSourceTab` 把标签页改绑到刚创建的对象并去掉本标记。
+     */
+    draft?: boolean;
   };
   /**
    * 上一次保存该对象时数据库报回来的编译错误。Oracle 接受 DDL 后对象会变成 INVALID，
@@ -3336,6 +3256,7 @@ export interface QueryTab {
       sourceKey?: string;
       star?: boolean;
       resultName: string;
+      resultNameQuoted?: boolean;
       expression: string;
     }[];
     groupByColumns?: {
@@ -3345,6 +3266,7 @@ export interface QueryTab {
       sourceKey?: string;
       star?: boolean;
       resultName: string;
+      resultNameQuoted?: boolean;
       expression: string;
     }[];
   };
@@ -3401,9 +3323,6 @@ export interface QueryTab {
   sqlTruncatedChars?: number;
   /** Path of the recovery file that holds the full SQL, when it was spilled. */
   sqlRecoveryPath?: string;
-  sqlRecoveryFingerprint?: string;
-  /** Original selection to keep in the snapshot when only the preview could be opened. */
-  sqlRecoverySelection?: QueryTab["editorSelection"];
   /** Whether to use auto-commit mode (default true). When false, multiple statements are
    *  wrapped in a single transaction. */
   autoCommit?: boolean;

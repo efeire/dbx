@@ -50,6 +50,11 @@ const snippetAutoUploadSetup = "settings.syncSnippetAutoUploadNeedsSetup";
 // leaks the raw key path, and a key missing from a locale silently shows
 // English.
 const FEATURE_MESSAGES: FeatureMessages[] = [
+  {
+    feature: "single-line snippet completion (#13598)",
+    keys: under("settings", ["snippetCompletionSingleLine", "snippetCompletionSingleLineDescription"]),
+    translated: true,
+  },
   { feature: "result grid menu preferences", keys: [...under("menuCustomization", ["gridTitle", "gridDescription"]), ...Object.values(RESULT_GRID_MENU_LABEL_KEYS)] },
   { feature: "SQL parameter request state (#15552)", keys: under("sqlParameters", ["requestPending", "targetChanged"]), translated: true },
   { feature: "snippet automatic upload setup (#12057)", keys: [snippetAutoUploadSetup, "settings.syncSnippetAutoUploadChecking", ...snippetAutoUploadRequirements], translated: true },
@@ -77,6 +82,7 @@ const FEATURE_MESSAGES: FeatureMessages[] = [
   { feature: "AstraFlow provider", keys: ["ai.astraflowDescription"], translated: true },
   { feature: "APINebula provider", keys: ["ai.apinebulaDescription"], translated: true },
   { feature: "x6.ai provider", keys: ["ai.x6aiDescription"], translated: true },
+  { feature: "Shengsuanyun provider", keys: ["ai.shengsuanyunDescription"], translated: true },
   { feature: "AI HTML preview (#6467)", keys: under("ai", ["htmlPreviewLabel", "htmlExpandPreview", "htmlExpandPreviewHint", "htmlSaveSafe", "htmlSaveFailed", "htmlCopySource", "htmlCopyRiskBody", "htmlCopyRiskAccept", "htmlCopyRiskRemember", "htmlCopyRiskToast"]) },
   { feature: "AI conversation export (#6467)", keys: under("ai", ["exportConversation", "conversationExportMarkdown", "conversationExportHtml", "conversationRoleUser", "conversationRoleAssistant", "conversationFailedMarker", "conversationExportEmpty"]) },
   { feature: "AI conversation management", keys: under("ai", ["renameConversation", "conversationRenameFailed", "clearDatabaseSelection", "searchDatabases", "noDatabasesFound"]) },
@@ -215,7 +221,7 @@ const FEATURE_MESSAGES: FeatureMessages[] = [
   { feature: "workspace bookmark list", keys: ["editor.bookmarks.*"], locales: ["en", "es", "it", "ja", "ko", "pt-BR", "ru", "th", "zh-CN", "zh-TW"], translated: true },
   { feature: "MCP history kind", keys: ["history.kinds.mcp"] },
   { feature: "editor selection to AI (#10058)", keys: under("ai", ["selectionChipLabel", "selectionChipDetail", "externalTargetUnavailable"]) },
-  { feature: "SQL formatter layout style", keys: under("settings", ["sqlFormatterLayoutStyle", "sqlFormatterLayoutStyleDbx", "sqlFormatterLayoutStyleClassic"]) },
+  { feature: "SQL formatter layout style", keys: under("settings", ["sqlFormatterLayoutStyle", "sqlFormatterLayoutStyleDbx", "sqlFormatterLayoutStyleClassic", "sqlFormatterLayoutStyleClauseNewline", "sqlFormatterLayoutStyleDataGrip"]) },
   { feature: "sidebar table structure shortcut", keys: ["settings.shortcutEditSidebarTableStructure"], locales: ALL_LOCALES.filter((locale) => locale !== "th") },
   {
     feature: "sidebar table double-click action (#15901)",

@@ -720,7 +720,7 @@ type server struct {
 	// manualConn + manualTx pin one physical Oracle session for interactive
 	// commit/rollback control across multiple execute_query RPCs.
 	manualConn                 *sql.Conn
-	manualTx                   manualTransaction
+	manualTx                   *sql.Tx
 	legacyJob                  *legacyJobSession
 	datapumpMu                 sync.Mutex
 	datapumps                  map[string]*datapumpEntry
@@ -936,7 +936,7 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 		return map[string]any{
 			"protocolVersion":      multiSessionProtocolVersion,
 			"agentProtocolVersion": multiSessionProtocolVersion,
-			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "multi_session", "native_job_legacy_v1", "structured_error_v1", "exact_metadata_identity_v1", "datapump_v1", "datapump_scoped_lifecycle_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1"},
+			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "multi_session", "native_job_legacy_v1", "structured_error_v1", "exact_metadata_identity_v1", "datapump_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1", plRoutineInspectCapability, plRoutineExecuteCapability},
 		}, false, nil
 	case "open_session":
 		agentSessionID := stringParam(params, "agentSessionId")
@@ -986,8 +986,8 @@ func (r *runtimeServer) dispatch(method string, params map[string]json.RawMessag
 		if err != nil {
 			return nil, false, err
 		}
-		active := session.server.cancelActiveQuery()
-		return map[string]bool{"ok": true, "active": active}, false, nil
+		session.server.cancelActiveQuery()
+		return map[string]bool{"ok": true}, false, nil
 	case "test_connection":
 		if r.plDebugRuntime {
 			return nil, false, errors.New("dedicated PL/SQL runtime cannot open test connections")
@@ -1090,7 +1090,7 @@ func (r *runtimeServer) session(agentSessionID string) (*agentSession, error) {
 	session := r.sessions[agentSessionID]
 	r.mu.RUnlock()
 	if session == nil {
-		return nil, fmt.Errorf("%w: %s", errAgentSessionNotFound, agentSessionID)
+		return nil, fmt.Errorf("agent session not found: %s", agentSessionID)
 	}
 	return session, nil
 }
@@ -1210,23 +1210,7 @@ func (s *server) handleLine(line string) (response, bool) {
 	return response{JSONRPC: "2.0", ID: req.ID, Result: result}, shutdown
 }
 
-func (s *server) dispatch(method string, params map[string]json.RawMessage) (_ any, _ bool, failure error) {
-	if s.hasManualTransaction() {
-		switch method {
-		case "execute_query", "execute_query_page", "fetch_query_page", "start_table_read", "fetch_table_read_page", "execute_transaction":
-			defer func() {
-				if oracleSessionConnectionLost(failure) {
-					s.releaseFailedManualSession()
-				}
-			}()
-		}
-	}
-	if tx, ok := s.manualTx.(*oracleManualTransaction); ok && tx.writeRollbackFailed {
-		switch method {
-		case "execute_query", "execute_query_page", "fetch_query_page", "start_table_read", "fetch_table_read_page", "execute_transaction":
-			return nil, false, errManualWriteRollbackUnconfirmed
-		}
-	}
+func (s *server) dispatch(method string, params map[string]json.RawMessage) (any, bool, error) {
 	if !keepsSessionSchemas(method, params) {
 		s.sessionSchemas.clear()
 	}
@@ -1240,7 +1224,7 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (_ a
 		return map[string]any{
 			"protocolVersion":      protocolVersion,
 			"agentProtocolVersion": protocolVersion,
-			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "native_job_legacy_v1", "exact_metadata_identity_v1", "datapump_v1", "datapump_scoped_lifecycle_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1"},
+			"capabilities":         []string{"connect", "test_connection", "metadata", "query", "transaction", "ddl", "native_job_legacy_v1", "exact_metadata_identity_v1", "datapump_v1", "object_list_comments_v1", "table_list_comments_v1", "query_page_bytes_v1", plRoutineInspectCapability, plRoutineExecuteCapability},
 		}, false, nil
 	case "connect":
 		var cp connectParams
@@ -1435,7 +1419,7 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (_ a
 	case "oracle_datapump_stop":
 		return s.stopDatapump(stringParam(params, "operationId")), false, nil
 	case "oracle_datapump_close":
-		s.releaseDatapump(stringParam(params, "operationId"))
+		s.closeDatapump()
 		return map[string]bool{"ok": true}, false, nil
 	case "commit_manual_transaction":
 		return map[string]bool{"ok": true}, false, s.commitManualTransaction()
@@ -1678,12 +1662,7 @@ func (s *server) disconnect() error {
 		s.plConnection = nil
 	}
 	s.closeAllQuerySessions()
-	if transaction, ok := s.manualTx.(*oracleManualTransaction); ok && transaction.settlementAttempted {
-		// Release the session without repeating or reversing an attempted settlement.
-		s.discardManualTransactionConnection()
-	} else {
-		_ = s.rollbackManualTransactionQuiet()
-	}
+	_ = s.rollbackManualTransactionQuiet()
 	s.closeDatapump()
 	jobErr := s.closeLegacyJob()
 	s.dbmsOutput.reset()
@@ -1719,12 +1698,7 @@ func (s *server) beginManualTransaction(schema string) error {
 			return err
 		}
 	}
-	var tx manualTransaction
-	if usesOCIProfile(s.params) {
-		tx, err = conn.BeginTx(context.Background(), nil)
-	} else {
-		tx, err = beginOracleManualTransaction(conn)
-	}
+	tx, err := conn.BeginTx(context.Background(), nil)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("begin manual transaction: %w", err)
@@ -1736,35 +1710,19 @@ func (s *server) beginManualTransaction(schema string) error {
 
 func (s *server) commitManualTransaction() error {
 	if s.manualTx == nil {
-		return errManualTransactionNotOpen
-	}
-	_, thin := s.manualTx.(*oracleManualTransaction)
-	if thin {
-		s.closeAllQuerySessions()
+		return errors.New("no manual transaction open")
 	}
 	err := s.manualTx.Commit()
-	if (err != nil && usesOCIProfile(s.params)) || oracleSessionConnectionLost(err) {
-		s.releaseFailedManualSession()
-	} else if err == nil || !thin {
-		s.clearManualTransaction()
-	}
+	s.clearManualTransaction()
 	return err
 }
 
 func (s *server) rollbackManualTransaction() error {
 	if s.manualTx == nil {
-		return errManualTransactionNotOpen
-	}
-	_, thin := s.manualTx.(*oracleManualTransaction)
-	if thin {
-		s.closeAllQuerySessions()
+		return errors.New("no manual transaction open")
 	}
 	err := s.manualTx.Rollback()
-	if (err != nil && usesOCIProfile(s.params)) || oracleSessionConnectionLost(err) {
-		s.releaseFailedManualSession()
-	} else if err == nil || !thin {
-		s.clearManualTransaction()
-	}
+	s.clearManualTransaction()
 	return err
 }
 
@@ -1772,15 +1730,8 @@ func (s *server) rollbackManualTransactionQuiet() error {
 	if s.manualTx == nil {
 		return nil
 	}
-	if _, thin := s.manualTx.(*oracleManualTransaction); thin {
-		s.closeAllQuerySessions()
-	}
 	err := s.manualTx.Rollback()
-	if err != nil && usesOCIProfile(s.params) {
-		s.releaseFailedManualSession()
-	} else {
-		s.clearManualTransaction()
-	}
+	s.clearManualTransaction()
 	return err
 }
 
@@ -3532,12 +3483,17 @@ func (s *server) resetIndexVisibility() {
 	s.indexVisibilityUnsupported = false
 }
 
+var oracleIndexVisibilityMissingRegexp = regexp.MustCompile(`(?i)\bORA-00904:[ \t]*(?:(?:"(?:[^"\r\n]|"")*"|[A-Z0-9_$#]+)\.)*(?:"VISIBILITY"|VISIBILITY)[ \t]*:`)
+
+// indexVisibilityMissing reports whether err is the dictionary rejecting the
+// VISIBILITY column itself. An ORA-00904 about another column, or about a column
+// whose name merely starts with VISIBILITY (VISIBILITY_FLAG), must not flip a
+// healthy 11g+ handle onto the 10g literal.
 func indexVisibilityMissing(err error) bool {
 	if err == nil {
 		return false
 	}
-	message := strings.ToUpper(err.Error())
-	return strings.Contains(message, "ORA-00904") && strings.Contains(message, "VISIBILITY")
+	return oracleIndexVisibilityMissingRegexp.MatchString(err.Error())
 }
 
 func (s *server) queryIndexMetadata(queryTemplate string, args []any) (*sql.Rows, error) {
@@ -5451,7 +5407,7 @@ func (s *server) executeQueryWithoutOutput(opts queryOptions) (queryResult, erro
 		}
 		s.activeCancelMu.Unlock()
 	}()
-	execResult, err := s.executeStatement(ctx, sqlText)
+	execResult, err := s.execContext(ctx, sqlText)
 	if err != nil {
 		return queryResult{}, err
 	}
@@ -6793,11 +6749,8 @@ func (s *server) queryRowsWithTimeout(sqlText string, args []any, timeoutSecs in
 	return rows, queryErr
 }
 
-func (s *server) cancelActiveQuery() bool {
+func (s *server) cancelActiveQuery() {
 	s.activeCancelMu.Lock()
-	// Retained rows can belong to an earlier page. They do not prove the
-	// incoming statement registered its cancellation context.
-	statementActive := s.statementCancel != nil || s.activeCancel != nil
 	cancels := make([]context.CancelFunc, 0, len(s.activeRows)+1)
 	if s.statementCancel != nil {
 		cancels = append(cancels, s.statementCancel)
@@ -6812,7 +6765,6 @@ func (s *server) cancelActiveQuery() bool {
 	for _, cancel := range cancels {
 		cancel()
 	}
-	return statementActive
 }
 
 func (s *server) closeRows(rows *sql.Rows) error {

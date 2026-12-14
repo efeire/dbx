@@ -2,7 +2,7 @@ import { useConnectionStore } from "@/stores/connectionStore";
 import { isSchemaAware as isSchemaAwareType, isSingleDatabase, usesTreeSchemaMode } from "@/lib/database/databaseCapabilities";
 import { sortSidebarNames } from "@/lib/database/databaseTree";
 import { filterSchemaNamesForConnection, schemaVisibilityDatabaseKey } from "@/lib/database/visibleDatabases";
-import { invalidateSchemaOptionsCache, loadingSchemaOptionsByKey, schemaOptionRequestGenerations, schemaOptionMetadata, schemaOptionRequests, schemaOptionsByKey } from "@/lib/database/schemaOptionsCache";
+import { loadingSchemaOptionsByKey, schemaOptionRequestGenerations, schemaOptionMetadata, schemaOptionRequests, schemaOptionsByKey, schemaOptionsErrorByKey, supersedeSchemaOptionsRequests } from "@/lib/database/schemaOptionsCache";
 import type { ConnectionConfig } from "@/types/database";
 
 export function hasSchemaOptionsCacheEntry(options: Record<string, string[]>, key: string): boolean {
@@ -40,9 +40,12 @@ export function useSchemaOptions() {
 
     // A forced read is a metadata freshness boundary: the picker may be holding
     // a list loaded before the schema set changed, or before the AI chat was
-    // retargeted to this database (#16609). Drop both in-flight and cached
-    // answers for the scope before starting the replacement request.
-    if (force) invalidateSchemaOptionsCache(connectionId, database);
+    // retargeted to this database (#16609). Supersede the in-flight reads so a
+    // slow answer cannot land after the fresh one, but keep the cached list: it
+    // stays on screen until the replacement arrives, and survives a failed read
+    // instead of turning the picker (and the editor toolbar, which shares the
+    // key) blank (#16628).
+    if (force) supersedeSchemaOptionsRequests(connectionId, database);
     const key = cacheKey(connectionId, database);
     const databaseKey = schemaVisibilityDatabaseKey(connection, database);
     const overrides = connection?.schema_visibility?.databases[databaseKey];
@@ -77,8 +80,15 @@ export function useSchemaOptions() {
         if (schemaOptionRequestGenerations.get(key) !== generation || requestRevision !== connectionStore.schemaChoiceRevision(connectionId, database)) return;
         schemaOptionMetadata.set(key, { selection: signature, oracleMaintainedSchemas: selection.oracleMaintainedSchemas, revision: requestRevision });
         schemaOptions.value[key] = selection.names;
+        delete schemaOptionsErrorByKey.value[key];
       } catch (e) {
-        if (schemaOptionRequestGenerations.get(key) === generation) schemaOptions.value[key] = [];
+        if (schemaOptionRequestGenerations.get(key) === generation) {
+          // Keep whatever list is already there. A stale list is still navigable and
+          // is shared with the editor toolbar; an empty one is not, and hiding the
+          // failure behind `[]` was the user-visible part of the bug.
+          if (!hasSchemaOptionsCacheEntry(schemaOptions.value, key)) schemaOptions.value[key] = [];
+          schemaOptionsErrorByKey.value[key] = e;
+        }
         throw e;
       } finally {
         if (schemaOptionRequestGenerations.get(key) === generation) {
@@ -96,6 +106,11 @@ export function useSchemaOptions() {
     return schemaOptionsForConnection(schemaOptions.value[key] ?? [], connectionStore.getConfig(connectionId), database, schemaOptionMetadata.get(key)?.oracleMaintainedSchemas);
   }
 
+  /** The last refresh failure for a picker target, or `undefined` when it is fresh. */
+  function getSchemaOptionsError(connectionId: string, database: string): unknown {
+    return schemaOptionsErrorByKey.value[cacheKey(connectionId, database)];
+  }
+
   function isLoadingSchemas(connectionId: string, database: string): boolean {
     return !!loadingSchemaOptions.value[cacheKey(connectionId, database)];
   }
@@ -105,6 +120,7 @@ export function useSchemaOptions() {
     loadingSchemaOptions,
     loadSchemaOptions,
     getSchemaOptionsForDb,
+    getSchemaOptionsError,
     isLoadingSchemas,
     isSchemaAware,
   };

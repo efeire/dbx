@@ -13,6 +13,7 @@ import { normalizeRedisKeyTemplates } from "@/lib/redis/redisKeyTemplates";
 import { normalizeCsvNullMode } from "@/lib/export/csvNullMode";
 import { normalizeAiSqlApplyTargetMode } from "@/lib/ai/aiSqlTargetTab";
 import { normalizeConnectTimeoutSecs, normalizeIdleDisconnectSecs, normalizeKeepaliveIntervalSecs, normalizeQueryTimeoutSecs, normalizeWriteTimeoutSecs } from "@/lib/connection/timeoutLimits";
+import { normalizeDdlDisplayMode } from "@/lib/sql/ddlTextPreferences";
 
 export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "fontFamily",
@@ -45,6 +46,7 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "batchColumnSelectionEnabled",
   "tableCompletionSchemaQualification",
   "insertSpaceAfterCompletion",
+  "snippetCompletionSingleLine",
   "sqlServerSpaceConfirmsCompletion",
   "functionCompletionIncludeParams",
   "sequenceCompletionEnabled",
@@ -56,6 +58,7 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "wordWrap",
   "showWhitespace",
   "ddlOpenMode",
+  "ddlDisplayMode",
   "vimModeEnabled",
   "caretBrowsingEnabled",
   "doubleClickStringSelectionMode",
@@ -63,7 +66,6 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "restoreSqlFromSourcePasteEnabled",
   "sqlSemanticDiagnosticsMode",
   "confirmDangerousSqlExecution",
-  "confirmFullScriptExecution",
   "confirmUnsavedSqlClose",
   "appCloseUnsavedTabsMode",
   "savedSqlOpenTargetMode",
@@ -133,6 +135,7 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "autoCalculateTotalRows",
   "flatteningMultiLineText",
   "dataGridShowWhitespace",
+  "dataGridShowZeroWidthChars",
   "modelGenerationTemplates",
   "hideCommonColumns",
   "hiddenCommonColumnNames",
@@ -284,6 +287,7 @@ function normalizedDraftValue(key: EditorSettingsDraftKey, value: unknown): unkn
   if (key === "webLogoPosition") return value === "right" || value === "hidden" ? value : "left";
   if (key === "aiSqlApplyTargetMode") return normalizeAiSqlApplyTargetMode(value);
   if (key === "colorizeConnectionTabsScope") return value === "active" ? "active" : "all";
+  if (key === "ddlDisplayMode") return normalizeDdlDisplayMode(value);
   // 全局连接/查询超时与连接编辑对话框「全局」档共用同一落盘口径（1~300 / 0~3600，0=不限），
   // 草稿比较与回填都走同一 normalize，避免输入框残留越界值导致面板卡在“未保存”。
   if (key === "globalConnectTimeoutSecs") return normalizeConnectTimeoutSecs(value);

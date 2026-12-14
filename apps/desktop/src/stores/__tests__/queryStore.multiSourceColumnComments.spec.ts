@@ -43,7 +43,6 @@ vi.mock("@/stores/connectionStore", () => ({
   useConnectionStore: () => ({
     ensureConnected: vi.fn().mockResolvedValue(undefined),
     getConfig: getConnectionConfig,
-    connectionStateRevision: () => 0,
     lookupLocalCompletionTables,
     recordConnectionLostError: vi.fn(),
   }),
@@ -224,13 +223,6 @@ describe("queryStore multi-source result column comments", () => {
     expect(tab.resultColumnComments).toEqual(["创建人", "代码明细编号", "代码明细名称"]);
     expect(getColumns).toHaveBeenCalledWith("dameng-1", "SYSDBA", "MixedSchema", "TDEMO1", undefined);
     expect(getColumns).not.toHaveBeenCalledWith("dameng-1", "SYSDBA", "MISSING_SCHEMA", "TDEMO1", undefined);
-
-    await store.executeTabSql(tabId, sql, { openInNewResultTab: true });
-    expect(tab.activeResultRunId).toBeTruthy();
-    tab.resultCountSql = "select count(*) from TDEMO1";
-    executeQuery.mockResolvedValueOnce({ columns: ["COUNT"], rows: [[1]], affected_rows: 0, execution_time_ms: 1 });
-    await store.countTabResultRows(tabId);
-    expect(executeQuery.mock.calls.at(-1)?.[3]).toBe("MixedSchema");
 
     const otherTabId = store.createTab("dameng-1", "SYSDBA", "Another query", "query", undefined, undefined, undefined, { forceNew: true });
     await store.executeTabSql(otherTabId, sql);

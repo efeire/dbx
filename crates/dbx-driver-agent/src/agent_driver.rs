@@ -22,7 +22,6 @@ type PendingAgentResponse = tokio::sync::oneshot::Sender<Result<Value, String>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuntimeCallPolicy {
     CancelSession,
-    AwaitManualStatement,
     PlDebug,
 }
 
@@ -245,14 +244,6 @@ impl AgentRuntimeClient {
         if self.failed.load(Ordering::Acquire) {
             return Err(AgentCallError::Transport { message: "Agent runtime is unavailable".to_string() });
         }
-        if policy == RuntimeCallPolicy::AwaitManualStatement
-            && cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(AgentCallError::Canceled {
-                stage: agent_error_stage(method),
-                operation_outcome: AgentOperationOutcome::NotStarted,
-            });
-        }
         let permit = if policy == RuntimeCallPolicy::PlDebug {
             if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
                 return Err(AgentCallError::Canceled {
@@ -397,29 +388,6 @@ impl AgentRuntimeClient {
                     Err(AgentCallError::Timeout { stage: agent_error_stage(method), operation_outcome })
                 }
             },
-            (None, Some(token)) if policy == RuntimeCallPolicy::AwaitManualStatement => {
-                tokio::pin!(receive);
-                tokio::select! {
-                    biased;
-                    result = &mut receive => result,
-                    _ = token.cancelled() => {
-                        // Cancellation is an interrupt request. Only the original
-                        // statement response can finish work on this session.
-                        loop {
-                            if self.cancel_session_request(&params).await != Some(false) {
-                                break receive.await;
-                            }
-                            // A request can reach cancel_session before the statement
-                            // registers its context. Retry while waiting for this receipt.
-                            tokio::select! {
-                                biased;
-                                result = &mut receive => break result,
-                                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                            }
-                        }
-                    }
-                }
-            }
             (None, Some(token)) => tokio::select! {
                 _ = token.cancelled() => {
                     let (operation_outcome, sent) = wait_outcome();
@@ -458,22 +426,21 @@ impl AgentRuntimeClient {
         sent: bool,
     ) {
         if sent && policy == RuntimeCallPolicy::CancelSession && method != AgentMethod::CancelSession.as_str() {
-            let _ = self.cancel_session_request(params).await;
+            self.cancel_session_request(params).await;
         }
     }
 
-    async fn cancel_session_request(&self, params: &Value) -> Option<bool> {
-        let agent_session_id = params.get("agentSessionId").and_then(Value::as_str)?;
-        Box::pin(self.call_typed::<Value>(
+    async fn cancel_session_request(&self, params: &Value) {
+        let Some(agent_session_id) = params.get("agentSessionId").and_then(Value::as_str) else {
+            return;
+        };
+        let _ = Box::pin(self.call_typed::<Value>(
             AgentMethod::CancelSession.as_str(),
             serde_json::json!({ "agentSessionId": agent_session_id }),
             Some(Duration::from_secs(5)),
             None,
         ))
-        .await
-        .ok()?
-        .get("active")
-        .and_then(Value::as_bool)
+        .await;
     }
 
     pub fn handshake(&self) -> &AgentHandshake {
@@ -1077,9 +1044,6 @@ pub fn valid_agent_error_combination(context: &AgentErrorContext) -> bool {
             context.session_disposition != AgentSessionDisposition::ReplaceRuntime
                 || context.operation_outcome == AgentOperationOutcome::Unknown
         }
-        AgentErrorCategory::Canceled if context.session_disposition == AgentSessionDisposition::Keep => {
-            matches!(context.stage, AgentErrorStage::Execute | AgentErrorStage::Fetch)
-        }
         AgentErrorCategory::Timeout | AgentErrorCategory::Canceled => {
             context.session_disposition == AgentSessionDisposition::Quarantine
         }
@@ -1245,7 +1209,6 @@ pub struct PooledAgentClient {
     agent_session_id: Option<String>,
     identifier_quote: Option<String>,
     compatibility_mode: Option<String>,
-    driver_profile: Option<String>,
 }
 
 impl PooledAgentClient {
@@ -1259,7 +1222,6 @@ impl PooledAgentClient {
             agent_session_id,
             identifier_quote,
             compatibility_mode: None,
-            driver_profile: None,
         }
     }
 
@@ -1270,15 +1232,6 @@ impl PooledAgentClient {
 
     pub fn compatibility_mode(&self) -> Option<&str> {
         self.compatibility_mode.as_deref()
-    }
-
-    pub fn with_driver_profile(mut self, profile: Option<String>) -> Self {
-        self.driver_profile = profile;
-        self
-    }
-
-    pub fn driver_profile(&self) -> Option<&str> {
-        self.driver_profile.as_deref()
     }
 
     pub fn identifier_quote(&self) -> Option<&str> {
@@ -1511,12 +1464,10 @@ pub enum AgentCapability {
     MongoBulkWrite,
     MongoRenameCollection,
     MongoFindCursor,
-    MongoExactDocumentId,
     NativeJobLegacyV1,
     NativeJobSessionV1,
     NativeJobLegacyObV1,
     DatapumpV1,
-    DatapumpScopedLifecycleV1,
     QueryPageBytesV1,
     MultiSession,
     StructuredErrorV1,
@@ -1600,7 +1551,7 @@ fn parse_agent_rpc_error_header(header: &str) -> (Option<i64>, String) {
 }
 
 impl AgentCapability {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 40] = [
         Self::ZooKeeperEndpointRoutes,
         Self::Connect,
         Self::TestConnection,
@@ -1628,21 +1579,19 @@ impl AgentCapability {
         Self::MongoBulkWrite,
         Self::MongoRenameCollection,
         Self::MongoFindCursor,
-        Self::MongoExactDocumentId,
         Self::NativeJobLegacyV1,
         Self::NativeJobSessionV1,
         Self::ExactMetadataIdentityV1,
         Self::DatapumpV1,
-        Self::DatapumpScopedLifecycleV1,
-        Self::MultiSession,
-        Self::StructuredErrorV1,
-        Self::BlobBindStatementsV1,
-        Self::NativeJobLegacyObV1,
         Self::ObjectListCommentsV1,
         Self::TableListCommentsV1,
         Self::QueryPageBytesV1,
         Self::PlRoutineInspectV1,
         Self::PlRoutineExecuteV2,
+        Self::MultiSession,
+        Self::StructuredErrorV1,
+        Self::BlobBindStatementsV1,
+        Self::NativeJobLegacyObV1,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1658,7 +1607,6 @@ impl AgentCapability {
             Self::NativeJobSessionV1 => "native_job_session_v1",
             Self::NativeJobLegacyObV1 => "native_job_legacy_ob_v1",
             Self::DatapumpV1 => "datapump_v1",
-            Self::DatapumpScopedLifecycleV1 => "datapump_scoped_lifecycle_v1",
             Self::QueryPageBytesV1 => "query_page_bytes_v1",
             Self::Connect => "connect",
             Self::TestConnection => "test_connection",
@@ -1686,7 +1634,6 @@ impl AgentCapability {
             Self::MongoBulkWrite => "mongo_bulk_write",
             Self::MongoRenameCollection => "mongo_rename_collection",
             Self::MongoFindCursor => "mongo_find_cursor",
-            Self::MongoExactDocumentId => "mongo_exact_document_id_v1",
             Self::MultiSession => "multi_session",
             Self::StructuredErrorV1 => "structured_error_v1",
         }
@@ -3614,46 +3561,6 @@ impl AgentDriverClient {
         self.call_method(AgentMethod::BeginManualTransaction, agent_manual_transaction_params(schema)).await
     }
 
-    pub async fn begin_manual_transaction_typed<T: DeserializeOwned + Send + 'static>(
-        &mut self,
-        schema: Option<&str>,
-    ) -> Result<T, AgentCallError> {
-        self.invalidate_cached_query();
-        self.call_method_typed(AgentMethod::BeginManualTransaction, agent_manual_transaction_params(schema)).await
-    }
-
-    pub async fn execute_oracle_manual_statement<T: DeserializeOwned + Send + 'static>(
-        &mut self,
-        method: AgentMethod,
-        mut params: Value,
-        cancel_token: Option<CancellationToken>,
-    ) -> Result<T, AgentCallError> {
-        self.invalidate_cached_query();
-        if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return Err(AgentCallError::Canceled {
-                stage: agent_error_stage(method.as_str()),
-                operation_outcome: AgentOperationOutcome::NotStarted,
-            });
-        }
-        if let Some(runtime) = &self.shared_runtime {
-            let session_id = self.agent_session_id.as_deref().ok_or("Shared Agent session id is missing")?;
-            params["agentSessionId"] = Value::String(session_id.to_owned());
-            return runtime
-                .call_typed_with_policy(
-                    method.as_str(),
-                    params,
-                    None,
-                    cancel_token,
-                    RuntimeCallPolicy::AwaitManualStatement,
-                )
-                .await
-                .map_err(|error| error.with_legacy_session_id(Some(session_id)));
-        }
-        // Agents on the legacy single-response stream cannot send an interrupt
-        // without abandoning that stream and its original transaction.
-        self.call_method_typed_with_timeout(method, params, None).await
-    }
-
     pub async fn commit_manual_transaction<T: DeserializeOwned + Send + 'static>(&mut self) -> Result<T, String> {
         self.invalidate_cached_query();
         self.call_method(AgentMethod::CommitManualTransaction, serde_json::json!({})).await
@@ -3712,9 +3619,8 @@ impl AgentDriverClient {
         self.invalidate_cached_query();
         let mut params = agent_transaction_params(database, previews, schema);
         params["boundStatements"] = serde_json::to_value(bound).map_err(|error| error.to_string())?;
-        params["queryTimeoutSecs"] = serde_json::json!(timeout_duration
-            .map(|duration| duration.as_secs().clamp(1, i32::MAX as u64))
-            .unwrap_or(0));
+        params["queryTimeoutSecs"] =
+            serde_json::json!(timeout_duration.map(|duration| duration.as_secs().max(1)).unwrap_or(30));
         self.call_method_typed_with_timeout(
             if use_transaction { AgentMethod::ExecuteTransaction } else { AgentMethod::ExecuteBatch },
             params,
@@ -4125,8 +4031,6 @@ pub fn agent_supports_capability(handshake: Option<&AgentHandshake>, capability:
             | AgentCapability::MongoRenameCollection
             | AgentCapability::MongoFindCursor
             | AgentCapability::DatapumpV1
-            | AgentCapability::DatapumpScopedLifecycleV1
-            | AgentCapability::MongoExactDocumentId
             | AgentCapability::QueryPageBytesV1
     ) {
         return handshake.map(|value| value.supports(capability)).unwrap_or(false);
@@ -5902,13 +5806,9 @@ def respond(req):
         with state_lock:
             cancel_count += 1
             event = blocked.get(session_id)
-            # The first cancellation can beat context registration in the agent.
-            if session_id == 'oracle-session' and cancel_count == 1:
-                write_response(req, {'ok': True, 'active': False})
-                return
         if event is not None:
             event.set()
-        write_response(req, {'ok': True, 'active': event is not None})
+        write_response(req, {'ok': True})
         return
 
     session_id = params.get('agentSessionId', '__legacy__')
@@ -6374,39 +6274,6 @@ for line in sys.stdin:
         let _ = std::fs::remove_file(script_path);
     }
 
-    #[tokio::test]
-    async fn oracle_manual_statement_cancel_retains_the_original_receipt_and_session() {
-        let (runtime, script_path) = spawn_stateful_test_runtime("oracle-manual-cancel").await;
-        let mut client = AgentDriverClient::shared_session(runtime.clone(), "oracle-session".to_string());
-        let token = CancellationToken::new();
-        let cancel = async {
-            while runtime_counter(&runtime, "blocked_count").await == 0 {
-                tokio::task::yield_now().await;
-            }
-            token.cancel();
-        };
-        let request = client.execute_oracle_manual_statement::<serde_json::Value>(
-            AgentMethod::ExecuteQuery,
-            serde_json::json!({"sql": "slow update finishes before cancellation"}),
-            Some(token.clone()),
-        );
-        let (receipt, ()) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(request, cancel) }).await.unwrap();
-        assert_eq!(receipt.unwrap()["count"], 1);
-        assert_eq!(runtime_counter(&runtime, "cancel_count").await, 2);
-        let next = client
-            .execute_oracle_manual_statement::<serde_json::Value>(
-                AgentMethod::ExecuteQuery,
-                serde_json::json!({"sql": "next statement"}),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(next["count"], 2);
-        runtime.kill();
-        let _ = std::fs::remove_file(script_path);
-    }
-
     async fn dedicated_transaction_cancel_probe(order: &str, enabled: bool, timeout: bool) {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("agent.py");
@@ -6807,17 +6674,6 @@ for line in sys.stdin:
         .await
         .unwrap();
         let statements = ["UPDATE t SET a = 1".to_string()];
-        client.handshake = Some(AgentHandshake {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            agent_protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: vec!["blob_bind_statements_v1".into()],
-            pl_debug: None,
-        });
-        let bound = [dbx_types::types::BlobBoundStatement {
-            preview_sql: statements[0].clone(),
-            sql: "UPDATE t SET a = ?".into(),
-            blob_parameters: vec!["00".into()],
-        }];
         for timeout in [Some(Duration::from_secs(7)), None] {
             let expected = if timeout.is_some() { 7 } else { 0 };
             let results: [serde_json::Value; 4] = [
@@ -6829,14 +6685,6 @@ for line in sys.stdin:
             for result in results {
                 assert_eq!(result["timeoutSecs"], expected);
                 assert_eq!(result["statements"], serde_json::json!(statements));
-            }
-            for use_transaction in [false, true] {
-                let result: serde_json::Value = client
-                    .execute_blob_bound_typed(Some("db"), &statements, &bound, Some("schema"), use_transaction, timeout)
-                    .await
-                    .unwrap();
-                assert_eq!(result["queryTimeoutSecs"], expected);
-                assert_eq!(result["boundStatements"][0]["sql"], bound[0].sql);
             }
         }
         client.kill();
@@ -7235,11 +7083,10 @@ for line in sys.stdin:
         assert_eq!(AgentCapability::DatapumpV1.as_str(), "datapump_v1");
         assert_eq!(AgentCapability::ObjectListCommentsV1.as_str(), "object_list_comments_v1");
         assert_eq!(AgentCapability::TableListCommentsV1.as_str(), "table_list_comments_v1");
-        assert_eq!(AgentCapability::DatapumpScopedLifecycleV1.as_str(), "datapump_scoped_lifecycle_v1");
         assert_eq!(AgentCapability::QueryPageBytesV1.as_str(), "query_page_bytes_v1");
         assert_eq!(AgentCapability::PlRoutineInspectV1.as_str(), "pl_routine_inspect_v1");
         assert_eq!(AgentCapability::PlRoutineExecuteV2.as_str(), "pl_routine_execute_v2");
-        assert_eq!(AgentCapability::ALL.len(), 42);
+        assert_eq!(AgentCapability::ALL.len(), 40);
     }
 
     #[test]
@@ -7666,22 +7513,6 @@ for line in sys.stdin:
         assert!(!agent_supports_capability(Some(&handshake), AgentCapability::ExactMetadataIdentityV1));
         handshake.capabilities.push("exact_metadata_identity_v1".into());
         assert!(agent_supports_capability(Some(&handshake), AgentCapability::ExactMetadataIdentityV1));
-    }
-
-    #[test]
-    fn datapump_scoped_lifecycle_requires_explicit_support() {
-        let mut handshake = AgentHandshake {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            agent_protocol_version: AGENT_PROTOCOL_VERSION,
-            capabilities: vec![AgentCapability::DatapumpV1.as_str().into()],
-            pl_debug: None,
-        };
-        let scoped = AgentCapability::DatapumpScopedLifecycleV1;
-        assert!(!agent_supports_capability(None, scoped));
-        assert!(agent_supports_capability(Some(&handshake), AgentCapability::DatapumpV1));
-        assert!(!agent_supports_capability(Some(&handshake), scoped));
-        handshake.capabilities.push(scoped.as_str().into());
-        assert!(agent_supports_capability(Some(&handshake), scoped));
     }
 
     #[test]

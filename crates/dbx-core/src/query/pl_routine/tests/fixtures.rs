@@ -117,8 +117,6 @@ for line in sys.stdin:
             crate::connection::TransactionSession {
                 mysql_data_charset: None,
                 workspace_client_session_id: Some("ordinary-tab".into()),
-                agent_client_session_id: Some("ordinary-tab".into()),
-                settlement_requested: false,
                 sqlserver: None,
                 connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::Agent {
                     client: self.client.clone(),

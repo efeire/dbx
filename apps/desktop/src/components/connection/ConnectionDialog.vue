@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import ConnectionTimeoutSelect from "./ConnectionTimeoutSelect.vue";
 import { supportsOracleDatabaseLinks } from "@/lib/database/oracleDatabaseLinks";
 import { connectionSupportsDatabaseUserAdmin } from "@/lib/database/databaseUserAdmin";
 import { nativeJobAdminSupported } from "@/lib/database/nativeJobAdmin";
@@ -14,7 +13,6 @@ import { Badge } from "@/components/ui/badge";
 import VisibleNameChecklist from "@/components/common/VisibleNameChecklist.vue";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
-import RedisAuthFields from "@/components/connection/RedisAuthFields.vue";
 import SavePasswordCheckbox from "@/components/connection/SavePasswordCheckbox.vue";
 import ConnectionParametersDialog from "@/components/connection/ConnectionParametersDialog.vue";
 import { parseConnectionParameters, patchConnectionParameter } from "@/lib/connection/connectionParameterDocument";
@@ -71,7 +69,7 @@ import { REDIS_SCAN_PAGE_SIZE_DEFAULT, REDIS_SCAN_PAGE_SIZE_MIN, REDIS_SCAN_PAGE
 import { normalizeRedisKeyTemplates, redisKeyTemplatesToTextarea } from "@/lib/redis/redisKeyTemplates";
 import { normalizeRedisDatabaseValue } from "@/lib/redis/redisDatabaseIndex";
 import { REDIS_VALUE_PREVIEW_LIMIT_KIB_MAX, REDIS_VALUE_PREVIEW_LIMIT_KIB_MIN, normalizeRedisValuePreviewLimitKiB } from "@/lib/redis/redisValuePreviewLimit";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { normalizeGlobalConnectTimeoutSecs, normalizeGlobalIdleDisconnectSecs, normalizeGlobalKeepaliveIntervalSecs, normalizeGlobalQueryTimeoutSecs, normalizeGlobalWriteTimeoutSecs, useSettingsStore } from "@/stores/settingsStore";
 import { useToast } from "@/composables/useToast";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import PluginConnectionFields from "@/components/plugins/PluginConnectionFields.vue";
@@ -145,7 +143,7 @@ import { copyToClipboard } from "@/lib/common/clipboard";
 import { buildConnectionUrlCopy, connectionUrlCopyFormats } from "@/lib/connection/connectionUrlBuilder";
 import { isSavedCredential, passwordViewerEnabled } from "@/lib/security/passwordViewer";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
-import { configuredDatabaseProductName, connectionConfigFingerprint, connectionDatabaseInfoFingerprint, databaseInfoCopyText, databaseInfoRows, normalizeDatabaseConnectionInfo, usesStructuredOracleConnectVariant, type DatabaseInfoField } from "@/lib/connection/connectionDatabaseInfo";
+import { configuredDatabaseProductName, connectionConfigFingerprint, databaseInfoCopyText, databaseInfoRows, normalizeDatabaseConnectionInfo, type DatabaseInfoField } from "@/lib/connection/connectionDatabaseInfo";
 import { agentDriverInstallKey, appendAgentDriverUpdateHint, connectionUsesSsh, hasAgentDriverUpdate, showAgentDriverInstallHint, type AgentDriverInstallState, type DriverStoreFocus } from "@/lib/connection/agentDriverInstallHint";
 import { prestoSqlBuiltinDriverPaths } from "@/lib/database/prestoSqlBuiltinDriver";
 import { JDBCX_DEFAULT_URL, JDBCX_DRIVER_PROFILE, JDBCX_JDBC_DRIVER_CLASS, ensureJdbcxRuntimeDrivers, isJdbcxRuntimeBundle, isJdbcxRuntimePath, jdbcxHighPrivilegeExtensionsEnabled, setJdbcxHighPrivilegeExtensionsEnabled } from "@/lib/database/jdbcxBuiltinDriver";
@@ -164,12 +162,13 @@ import { buildMqKafkaConnectionExtra, mqKafkaConnectionTarget, resolveMqKafkaCon
 import { buildKafkaTlsSection, kafkaTlsFromExternalConfig, type KafkaTlsConfig } from "@/lib/connection/kafkaTlsOptions";
 import { assertCompleteDatabaseCategories, databaseSelectionForCategory } from "@/lib/connection/databaseCategoryOptions";
 import { loadConnectionPickerView, saveConnectionPickerView, type DbPickerView } from "@/lib/connection/connectionPickerViewPreference";
+import { loadConnectionPickerFavorites, saveConnectionPickerFavorites, toggleConnectionPickerFavorite } from "@/lib/connection/connectionPickerFavorites";
 import { buildRocketMqConfig, hydrateRocketMqConfig, isRocketMqConfigValid, rocketMqConnectionTarget } from "@/lib/connection/rocketmqConfig";
 import { normalizeRabbitmqAddresses, parseRabbitmqAddress } from "@/lib/connection/rabbitmqAddresses";
 import { pluginFieldHasValue as pluginFieldHasValueOf, pluginFieldIsRequired, pluginFieldIsVisible } from "@/lib/plugins/pluginFieldConditions";
 import { detectMqUiAuthKind, isMqAuthKindAllowedForSystem, type MqUiAuthKind } from "@/lib/connection/mqAuth";
 import { driverInstallProgressChannel, driverInstallProgressPercent, isDriverInstallProgressForOperation, requestAgentInstallCancellation, resolveAgentInstallOutcome, type DriverInstallProgress } from "@/lib/connection/driverInstallProgressUi";
-import { readSqlServerEncryption, requiresSqlServerLegacyCompatibilityComponent, setSqlServerEncryption, setSqlServerLegacyCompatibilityConfig, sqlServerUsesLegacyCompatibility, SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_KEY } from "@/lib/connection/sqlServerLegacyCompatibility";
+import { requiresSqlServerLegacyCompatibilityComponent, setSqlServerLegacyCompatibilityConfig, sqlServerUsesLegacyCompatibility, SQLSERVER_LEGACY_COMPATIBILITY_DRIVER_KEY } from "@/lib/connection/sqlServerLegacyCompatibility";
 import {
   isValidSqlServerCertificateHostName,
   setSqlServerAuthentication,
@@ -217,6 +216,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Square,
+  Star,
   Trash2,
   X,
 } from "@lucide/vue";
@@ -306,6 +306,10 @@ import {
 type DbOption = Omit<ConnectionPickerOption, "category"> & { category?: DbCategoryKey; plugin?: boolean; pluginId?: string; pluginIcon?: string };
 type DbCategoryKey = ConnectionProfileCategory | "plugins";
 type DbCategory = { key: DbCategoryKey; title: string; options: DbOption[] };
+// "favorites" is a virtual view derived from the real categories; it must never
+// enter dbCategoryMetadata or the category completeness assertion.
+type DbPickerCategoryKey = DbCategoryKey | "favorites";
+type DbPickerCategory = Omit<DbCategory, "key"> & { key: DbPickerCategoryKey };
 type DialogStep = "select" | "config";
 export type ConfigTab = "connection" | "advanced" | "tls" | "transport";
 type ProductionScope = "connection" | "databases";
@@ -385,13 +389,16 @@ const showConnectionNotesInSidebar = computed({
   get: () => connectionNoteVisibilityDraft.value,
   set: (value: boolean) => setConnectionNoteVisibilityDraft(connectionNoteVisibilityDraft, value),
 });
+const editGlobalConnectTimeoutSecs = ref(settingsStore.editorSettings.globalConnectTimeoutSecs);
+const editGlobalQueryTimeoutSecs = ref(settingsStore.editorSettings.globalQueryTimeoutSecs);
+const editGlobalWriteTimeoutSecs = ref(settingsStore.editorSettings.globalWriteTimeoutSecs);
+const editGlobalIdleDisconnectSecs = ref(settingsStore.editorSettings.globalIdleDisconnectSecs);
+const editGlobalKeepaliveIntervalSecs = ref(settingsStore.editorSettings.globalKeepaliveIntervalSecs);
 const editRedisValuePreviewLimitKiB = ref(settingsStore.editorSettings.redisValuePreviewLimitKiB);
 const open = defineModel<boolean>("open", { default: false });
 const isDesktop = isTauriRuntime();
 const sqlSaveDirectory = ref("");
 let initialSqlSaveDirectory = "";
-let initialOracleConnectionType: ConnectionConfig["oracle_connection_type"];
-let initialRedisSavePassword: ConnectionConfig["save_password"];
 
 const props = defineProps<{
   editConfig?: ConnectionConfig;
@@ -435,35 +442,7 @@ const testedConfigId = ref("");
 const testedGeneratedName = ref("");
 const savedDatabaseInfo = ref<DatabaseConnectionInfo | null>(null);
 const savedDatabaseInfoFingerprint = ref("");
-const savedDraftDatabaseInfoFingerprint = ref("");
-const savedDatabaseInfoTargetFingerprint = ref("");
-const inheritedTimeoutFields = [
-  ["connect_timeout_inherit", "connect_timeout_secs"],
-  ["query_timeout_inherit", "query_timeout_secs"],
-  ["write_timeout_inherit", "write_timeout_secs"],
-  ["idle_disconnect_inherit", "idle_disconnect_secs"],
-  ["keepalive_interval_inherit", "keepalive_interval_secs"],
-] as const;
-type InheritedTimeoutValues = Partial<Pick<ConnectionConfig, (typeof inheritedTimeoutFields)[number][1]>>;
-let editingTarget: { id: string; fingerprint: string; inheritedTimeouts: InheritedTimeoutValues; editRevision?: string; oracleMode?: { value: ConnectionConfig["oracle_connection_type"] } } | undefined;
-
-function rememberEditingTarget(config?: ConnectionConfig) {
-  if (!config) {
-    editingTarget = undefined;
-    return;
-  }
-  const inheritedTimeouts: InheritedTimeoutValues = {};
-  for (const [inherit, seconds] of inheritedTimeoutFields) {
-    if (config[inherit] === true) inheritedTimeouts[seconds] = config[seconds];
-  }
-  editingTarget = {
-    id: config.id,
-    fingerprint: connectionConfigFingerprint(config),
-    inheritedTimeouts,
-    editRevision: config.edit_revision,
-    oracleMode: usesStructuredOracleConnectVariant(config) ? { value: config.oracle_connection_type } : undefined,
-  };
-}
+const savedConnectionConfigFingerprint = ref("");
 const showAgentInstallDialog = ref(false);
 const agentInstallRunning = ref(false);
 const agentInstallOperationId = ref<string | null>(null);
@@ -574,10 +553,6 @@ const defaultForm = (): ConnectionForm => ({
   jdbc_driver_class: undefined,
   jdbc_driver_paths: [],
   redis_connection_mode: "standalone",
-  redis_auth_mode: undefined,
-  redis_sentinel_auth_mode: undefined,
-  redis_password_provided: undefined,
-  redis_sentinel_password_provided: undefined,
   redis_sentinel_master: "",
   redis_sentinel_nodes: "",
   redis_sentinel_username: "",
@@ -809,21 +784,11 @@ function sshLayersForConfig(config: LegacyConnectionConfig): SshTunnelConfig[] {
 }
 
 const form = ref(defaultForm());
-type RedisAuthDrafts = Map<ConnectionConfig["redis_auth_mode"], { username?: string; password?: string; provided?: boolean }>;
-const redisDataAuthDrafts: RedisAuthDrafts = new Map();
-const redisSentinelAuthDrafts: RedisAuthDrafts = new Map();
-watch(
-  [open, editingId, draftTestConnectionId],
-  () => {
-    redisDataAuthDrafts.clear();
-    redisSentinelAuthDrafts.clear();
-  },
-  { flush: "sync" },
-);
 
 const navigationVisibilityFields = ["show_system_schemas", "visible_schemas", "schema_visibility", "visible_databases", "visible_database_patterns"] as const;
 let navigationVisibilityBaseline: Partial<Record<(typeof navigationVisibilityFields)[number], string>> = {};
 let navigationVisibilityKind = "";
+let editingTargetFingerprint: string | undefined;
 const editedNavigationVisibilityFields = new Set<(typeof navigationVisibilityFields)[number]>();
 const editedVisibleSchemaKeys = new Set<string>();
 function rememberNavigationVisibilityDraft() {
@@ -839,7 +804,7 @@ function navigationVisibilityEditOptions() {
   const changedKeys = sameKind
     ? [...new Set([...Object.keys(previousSchemas), ...Object.keys(form.value.visible_schemas ?? {}), ...editedVisibleSchemaKeys])].filter((key) => editedVisibleSchemaKeys.has(key) || JSON.stringify(previousSchemas[key]) !== JSON.stringify(form.value.visible_schemas?.[key]))
     : [];
-  return { preserveNavigationVisibility, updatedVisibleSchemaKeys: changedKeys.length ? changedKeys : undefined, expectedFingerprint: editingTarget?.fingerprint };
+  return { preserveNavigationVisibility, updatedVisibleSchemaKeys: changedKeys.length ? changedKeys : undefined, expectedFingerprint: editingTargetFingerprint };
 }
 function applySavedNavigationVisibility(config: ConnectionConfig) {
   form.value.show_system_schemas = config.show_system_schemas === true;
@@ -1046,9 +1011,8 @@ function handleHostPaste(event: ClipboardEvent) {
  * 合理场景（例如用户只是不想要保活），不该把配置挡在门外。
  */
 const idleDisconnectKeepaliveWarning = computed(() => {
-  const settings = settingsStore.editorSettings;
-  const idle = form.value.idle_disconnect_inherit === true ? settings.globalIdleDisconnectSecs : Number(form.value.idle_disconnect_secs);
-  const keepalive = form.value.keepalive_interval_inherit === true ? settings.globalKeepaliveIntervalSecs : Number(form.value.keepalive_interval_secs);
+  const idle = form.value.idle_disconnect_inherit === true ? Number(editGlobalIdleDisconnectSecs.value) : Number(form.value.idle_disconnect_secs);
+  const keepalive = form.value.keepalive_interval_inherit === true ? Number(editGlobalKeepaliveIntervalSecs.value) : Number(form.value.keepalive_interval_secs);
   return idle > 0 && keepalive > 0 && idle <= keepalive;
 });
 
@@ -1078,6 +1042,12 @@ const showConnectionUrlCopyConfirm = ref(false);
 const meilisearchHostInput = ref("");
 const appliedMeilisearchHostInput = ref("");
 const oracleTnsAdminPath = ref("");
+const oracleMode = computed(() => {
+  const mode = form.value.oracle_connection_type;
+  if (mode === "tns") return "tns";
+  if (mode === "sid" || mode === "descriptor_sid") return "sid";
+  return "service_name";
+});
 /** 每次进入 OCI 模式只提醒一次 Instant Client 目录，避免反复点“测试”时刷屏。 */
 const oracleOciClientPathReminded = ref(false);
 const oceanbaseSubMode = ref<"mysql" | "oracle">("mysql");
@@ -1104,7 +1074,10 @@ const damengJvmOptions = ref("");
 const dialogStep = ref<DialogStep>("select");
 const dbPickerView = ref<DbPickerView>(loadConnectionPickerView());
 const dbSearchQuery = ref("");
-const selectedDbCategory = ref<DbCategoryKey>("sql");
+const selectedDbCategory = ref<DbPickerCategoryKey>("sql");
+// Set by user interaction with the picker so a plugin-list load that finishes
+// later cannot move the category (and selection) away from what the user picked.
+const dbPickerTouchedSinceOpen = ref(false);
 const configTab = ref<ConfigTab>("connection");
 
 // 对话框拖动功能
@@ -2807,29 +2780,27 @@ async function installSqlServerLegacyCompatibilityComponentIfNeeded(): Promise<b
 }
 
 async function setSqlServerDriverMode(mode: "auto" | "legacy") {
-  const draft = form.value;
-  if (draft.db_type !== "sqlserver") return;
-  if (mode === "legacy" && !canSelectSqlServerLegacyDriver.value) return;
+  if (form.value.db_type !== "sqlserver") return;
+  if (mode === "legacy" && sqlServerUsesWindowsAuthentication(form.value)) return;
   // The connection test may still be using the previous compatibility mode.
   resetTestState();
   if (mode === "auto") {
-    setSqlServerLegacyCompatibilityConfig(draft, false);
+    setSqlServerLegacyCompatibilityConfig(form.value, false);
     return;
   }
 
   try {
     const installed = await installSqlServerLegacyCompatibilityComponentIfNeeded();
-    if (form.value !== draft || draft.db_type !== "sqlserver" || !canSelectSqlServerLegacyDriver.value) return;
     if (!installed) {
       // User cancelled the download: never leave the form in legacy mode
       // without the component installed.
-      setSqlServerLegacyCompatibilityConfig(draft, false);
+      setSqlServerLegacyCompatibilityConfig(form.value, false);
       return;
     }
-    setSqlServerLegacyCompatibilityConfig(draft, true);
+    setSqlServerLegacyCompatibilityConfig(form.value, true);
     testResult.value = null;
   } catch {
-    if (form.value === draft && draft.db_type === "sqlserver") setSqlServerLegacyCompatibilityConfig(draft, false);
+    setSqlServerLegacyCompatibilityConfig(form.value, false);
   }
 }
 
@@ -2847,20 +2818,18 @@ function clearTestedConnectionInfo() {
 function clearSavedDatabaseInfo() {
   savedDatabaseInfo.value = null;
   savedDatabaseInfoFingerprint.value = "";
-  savedDraftDatabaseInfoFingerprint.value = "";
-  savedDatabaseInfoTargetFingerprint.value = "";
+  savedConnectionConfigFingerprint.value = "";
 }
 
 function applySavedDatabaseInfo(config: ConnectionConfig) {
   clearSavedDatabaseInfo();
   try {
     const current = connectionConfigForSubmit(config.id, config.name);
-    savedDraftDatabaseInfoFingerprint.value = connectionDatabaseInfoFingerprint(current, form.value.name);
-    savedDatabaseInfoTargetFingerprint.value = connectionDatabaseInfoFingerprint(config);
+    savedConnectionConfigFingerprint.value = connectionConfigFingerprint(current, form.value.name);
     const info = normalizeDatabaseConnectionInfo(config.database_info);
     if (info) {
       savedDatabaseInfo.value = info;
-      savedDatabaseInfoFingerprint.value = savedDraftDatabaseInfoFingerprint.value;
+      savedDatabaseInfoFingerprint.value = savedConnectionConfigFingerprint.value;
     }
   } catch {
     clearSavedDatabaseInfo();
@@ -2869,38 +2838,40 @@ function applySavedDatabaseInfo(config: ConnectionConfig) {
 
 function applySuccessfulConnectionTest(result: ConnectionTestResult, config: ConnectionConfig, sourceName: string) {
   testResult.value = { ok: true, ...result };
-  testedConfigFingerprint.value = connectionDatabaseInfoFingerprint(config, sourceName);
+  testedConfigFingerprint.value = connectionConfigFingerprint(config, sourceName);
   testedConfigId.value = config.id;
   testedGeneratedName.value = config.name;
 }
 
 async function persistSuccessfulConnectionTest(result: ConnectionTestResult, config: ConnectionConfig, sourceName: string, runId: number) {
-  if (!editingId.value || !result.databaseInfo || !savedDraftDatabaseInfoFingerprint.value) return;
-  const fingerprint = connectionDatabaseInfoFingerprint(config, sourceName);
-  const persistedDraftId = editingId.value;
+  if (!editingId.value || !result.databaseInfo || !savedConnectionConfigFingerprint.value) return;
+  const fingerprint = connectionConfigFingerprint(config, sourceName);
+  let currentDraftFingerprint: string;
+  try {
+    const currentDraft = connectionConfigForSubmit(editingId.value, form.value.name);
+    currentDraftFingerprint = connectionConfigFingerprint(currentDraft, form.value.name);
+  } catch {
+    return;
+  }
   // An in-flight test must not publish its saved snapshot after the user edits,
   // switches, or closes the draft that initiated it.
-  const isCurrent = () => {
-    if (!open.value || runId !== testRunId || editingId.value !== persistedDraftId || !matchesSavedDatabaseInfoTarget(persistedDraftId)) return false;
-    try {
-      const currentDraft = connectionConfigForSubmit(persistedDraftId, form.value.name);
-      return canPersistConnectionTestResult({
-        testConfigId: config.id,
-        activeDraftId: editingId.value,
-        testRunId: runId,
-        activeTestRunId: testRunId,
-        submittedFingerprint: fingerprint,
-        savedFingerprint: savedDraftDatabaseInfoFingerprint.value,
-        currentDraftFingerprint: connectionDatabaseInfoFingerprint(currentDraft, form.value.name),
-      });
-    } catch {
-      return false;
-    }
-  };
-  if (!isCurrent()) return;
+  if (
+    !canPersistConnectionTestResult({
+      testConfigId: config.id,
+      activeDraftId: editingId.value,
+      testRunId: runId,
+      activeTestRunId: testRunId,
+      submittedFingerprint: fingerprint,
+      savedFingerprint: savedConnectionConfigFingerprint.value,
+      currentDraftFingerprint,
+    })
+  ) {
+    return;
+  }
+  const persistedDraftId = editingId.value;
   try {
-    await store.updateConnectionDatabaseInfo(persistedDraftId, result.databaseInfo, undefined, isCurrent);
-    if (!isCurrent()) return;
+    await store.updateConnectionDatabaseInfo(persistedDraftId, result.databaseInfo);
+    if (runId !== testRunId || editingId.value !== persistedDraftId) return;
     savedDatabaseInfo.value = { ...result.databaseInfo };
     savedDatabaseInfoFingerprint.value = fingerprint;
   } catch {
@@ -2908,14 +2879,8 @@ async function persistSuccessfulConnectionTest(result: ConnectionTestResult, con
   }
 }
 
-function matchesSavedDatabaseInfoTarget(id: string): boolean {
-  const savedConfig = store.getConfig(id);
-  return !!savedConfig && connectionDatabaseInfoFingerprint(savedConfig) === savedDatabaseInfoTargetFingerprint.value;
-}
-
 async function testConnectionWithTimeout(config: ConnectionConfig, runId: number): Promise<ConnectionTestResult> {
   await tunnelProfileStore.init();
-  normalizeCurrentConnectionTimeouts(config);
   const timeoutMs = connectionAttemptTimeoutMs(config, tunnelProfileStore.profileById);
   const timeoutMessage = connectionAttemptTimeoutMessage(timeoutMs);
   const promise = api.testConnectionWithInfo(config);
@@ -3455,9 +3420,6 @@ watch(
       sqlSaveDirectory.value = initialSqlSaveDirectory;
     }
     if (syncAction === "preserve") return;
-    // A saved-row refresh must not change which options this draft started with.
-    initialOracleConnectionType = savedConfig?.db_type === "oracle" ? savedConfig.oracle_connection_type || "service_name" : undefined;
-    initialRedisSavePassword = savedConfig?.db_type === "redis" ? savedConfig.save_password : undefined;
     showConnectionUrlCopyConfirm.value = false;
     resetVisibleSchemasState();
     // Hydrate a detached edit draft before form watchers observe it. Do not
@@ -3467,11 +3429,16 @@ watch(
     const connectionUpdate = savedConfig && props.updatePrefill?.connectionId === savedConfig.id ? props.updatePrefill : null;
     const config = connectionUpdate && savedConfig ? applyConnectionEditPrefill(savedConfig, connectionUpdate) : savedConfig;
     resetConnectionNoteVisibilityDraft(connectionNoteVisibilityDraft, settingsStore.editorSettings.sidebarShowConnectionNotes);
+    editGlobalConnectTimeoutSecs.value = settingsStore.editorSettings.globalConnectTimeoutSecs;
+    editGlobalQueryTimeoutSecs.value = settingsStore.editorSettings.globalQueryTimeoutSecs;
+    editGlobalWriteTimeoutSecs.value = settingsStore.editorSettings.globalWriteTimeoutSecs;
+    editGlobalIdleDisconnectSecs.value = settingsStore.editorSettings.globalIdleDisconnectSecs;
+    editGlobalKeepaliveIntervalSecs.value = settingsStore.editorSettings.globalKeepaliveIntervalSecs;
     editRedisValuePreviewLimitKiB.value = settingsStore.editorSettings.redisValuePreviewLimitKiB;
     if (syncAction === "hydrate" && config) {
-      rememberEditingTarget(savedConfig ?? undefined);
       hydratingConnectionDraft = true;
       visibleSchemaDatabaseContext.value = props.initialVisibleSchemaDatabase === "_" ? "" : props.initialVisibleSchemaDatabase;
+      editingTargetFingerprint = connectionConfigFingerprint(savedConfig!);
       appliedConnectionUpdate = connectionUpdate;
       if (connectionUpdate) applyingConnectionUpdate = true;
       clearSavedDatabaseInfo();
@@ -3521,10 +3488,6 @@ watch(
         jdbc_driver_class: config.db_type === "sundb" ? sundbJdbcDriverClass(config) : config.jdbc_driver_class,
         jdbc_driver_paths: config.jdbc_driver_paths || [],
         redis_connection_mode: config.redis_connection_mode || "standalone",
-        redis_auth_mode: config.redis_auth_mode,
-        redis_sentinel_auth_mode: config.redis_sentinel_auth_mode,
-        redis_password_provided: config.redis_password_provided,
-        redis_sentinel_password_provided: config.redis_sentinel_password_provided,
         redis_sentinel_master: config.redis_sentinel_master || "",
         redis_sentinel_nodes: config.redis_sentinel_nodes || "",
         redis_sentinel_username: config.redis_sentinel_username || "",
@@ -3666,7 +3629,7 @@ watch(
       appliedConnectionUpdate = null;
       clearSavedDatabaseInfo();
       editingId.value = null;
-      rememberEditingTarget();
+      editingTargetFingerprint = undefined;
       visibleSchemaDatabaseContext.value = undefined;
       selectedConnectionGroupId.value = initialConnectionGroupId();
       form.value = defaultForm();
@@ -3738,26 +3701,6 @@ const databaseLabel = computed(() => {
   if (form.value.db_type === "oracle") return t("connection.serviceName");
   if (form.value.db_type === "influxdb" && influxDbVersion.value === "2") return "Bucket";
   return t("connection.database");
-});
-
-const oracleMode = computed(() => {
-  const mode = form.value.oracle_connection_type;
-  if (mode === "tns") return "tns";
-  if (mode === "sid" || mode === "descriptor_sid") return "sid";
-  return "service_name";
-});
-
-const oracleVariantDescription = computed(() => {
-  switch (form.value.oracle_connection_type) {
-    case "descriptor_service_name":
-      return "(DESCRIPTION=…(SERVICE_NAME=…))";
-    case "descriptor_sid":
-      return "(DESCRIPTION=…(SID=…))";
-    case "legacy_service_name":
-      return "@host:port/service";
-    default:
-      return "";
-  }
 });
 
 const databasePlaceholder = computed(() => {
@@ -3843,13 +3786,17 @@ function defaultDatabaseForProfile() {
   return "";
 }
 
+function selectDbTypeFromPicker(value: string) {
+  dbPickerTouchedSinceOpen.value = true;
+  onDbTypeChange(value);
+}
+
 function onDbTypeChange(val: string) {
   if (!editingId.value && val === selectedType.value) return;
   if (!editingId.value) {
     resetForm({ preservePickerState: true });
   }
-  const category = dbCategoryForOption(val);
-  if (category) selectedDbCategory.value = category;
+  syncSelectedDbCategoryForOption(val);
   // Keep in sync with PLUGIN_CONNECTION_PROVIDER_OPTION_PREFIX in lib/plugins/frontendPlugin.
   if (val.startsWith("plugin-provider:")) {
     onPluginProviderOptionChange(val);
@@ -3873,8 +3820,7 @@ function onPluginProviderOptionChange(val: string) {
 
 function selectIgniteConnectionProfile(profile: IgniteConnectionProfile) {
   if (form.value.db_type === profile) return;
-  const category = dbCategoryForOption(profile);
-  if (category) selectedDbCategory.value = category;
+  syncSelectedDbCategoryForOption(profile);
   customDriverName.value = "";
   applyProfile(profile, true);
   resetTestState();
@@ -4158,6 +4104,26 @@ const dbCategories = computed<DbCategory[]>(() => {
   return categories;
 });
 
+const favoriteDbValues = ref<string[]>(loadConnectionPickerFavorites());
+
+// Derived from the visible categories: an option whose plugin is uninstalled just
+// disappears from the list, while its stored id survives so reinstalling restores it.
+const favoriteDbOptions = computed<DbOption[]>(() => {
+  const optionsByValue = new Map<string, DbOption>();
+  for (const category of dbCategories.value) {
+    for (const option of category.options) optionsByValue.set(option.value, option);
+  }
+  return favoriteDbValues.value.map((value) => optionsByValue.get(value)).filter((option): option is DbOption => option !== undefined);
+});
+
+const favoritesCategory = computed<DbPickerCategory>(() => ({
+  key: "favorites",
+  title: t("connection.databaseCategoryFavorites"),
+  options: favoriteDbOptions.value,
+}));
+
+const pickerCategories = computed<DbPickerCategory[]>(() => [favoritesCategory.value, ...dbCategories.value]);
+
 function matchesDbOption(option: DbOption, keyword: string, categoryTitle = "") {
   const profile = driverProfiles[option.value];
   return [option.label, option.value, profile?.label, profile?.type, categoryTitle, ...(PICKER_SEARCH_ALIASES[option.value] ?? [])].some((value) =>
@@ -4181,11 +4147,14 @@ const filteredDbCategories = computed<DbCategory[]>(() => {
     .filter((category) => category.options.length > 0);
 });
 
-const visibleDbCategories = computed<DbCategory[]>(() => {
+const visibleDbCategories = computed<DbPickerCategory[]>(() => {
+  // Search keeps matching the real categories only; otherwise a favorited option
+  // would surface twice (under "favorites" and under its real category).
   if (isDbSearchActive.value) return filteredDbCategories.value;
-  return filteredDbCategories.value.filter((category) => category.key === selectedDbCategory.value);
+  return pickerCategories.value.filter((category) => category.key === selectedDbCategory.value);
 });
 const hasDbPickerResults = computed(() => visibleDbCategories.value.some((category) => category.options.length > 0));
+const isFavoritesCategorySelected = computed(() => !isDbSearchActive.value && selectedDbCategory.value === "favorites");
 function isPickerOptionSelected(optionValue: string): boolean {
   return selectedType.value === optionValue || MERGED_PICKER_OPTION_FOR_TYPE[selectedType.value] === optionValue;
 }
@@ -4198,12 +4167,59 @@ const showPolarDbPickerHint = computed(() => {
   return visibleDbCategories.value.some((category) => category.options.some((option) => option.value === "polardb" || option.value === "postgres"));
 });
 
-function selectDbCategory(category: DbCategoryKey) {
+function selectDbCategory(category: DbPickerCategoryKey) {
+  dbPickerTouchedSinceOpen.value = true;
   selectedDbCategory.value = category;
   dbSearchQuery.value = "";
-  const categoryOptions = dbCategories.value.find((definition) => definition.key === category)?.options.map((option) => option.value) ?? [];
+  const categoryOptions = pickerCategories.value.find((definition) => definition.key === category)?.options.map((option) => option.value) ?? [];
   const nextSelection = databaseSelectionForCategory(selectedType.value, categoryOptions);
   if (nextSelection && nextSelection !== selectedType.value) onDbTypeChange(nextSelection);
+}
+
+// Keep the active category when it already shows the option: switching away from
+// "favorites" on a single click would make the list vanish under the cursor.
+function syncSelectedDbCategoryForOption(value: string) {
+  const pickerValue = MERGED_PICKER_OPTION_FOR_TYPE[value] ?? value;
+  const current = pickerCategories.value.find((category) => category.key === selectedDbCategory.value);
+  if (current?.options.some((option) => option.value === pickerValue)) return;
+  const category = dbCategoryForOption(value);
+  if (category) selectedDbCategory.value = category;
+}
+
+function isFavoriteDb(value: string): boolean {
+  return favoriteDbValues.value.includes(value);
+}
+
+function favoriteDbActionLabel(option: DbOption): string {
+  return t(isFavoriteDb(option.value) ? "connection.removeFromFavorites" : "connection.addToFavorites", { database: option.label });
+}
+
+function toggleFavoriteDb(value: string) {
+  const next = toggleConnectionPickerFavorite(favoriteDbValues.value, value);
+  favoriteDbValues.value = next;
+  saveConnectionPickerFavorites(next);
+  if (next.includes(value)) return;
+  // Unfavoriting the selected card while browsing "favorites" falls back to the
+  // next favorite; with none left the selection stays but "Next" is disabled and
+  // the empty state explains why. Search results are a global view, so keep the
+  // selection there untouched.
+  if (isDbSearchActive.value || selectedDbCategory.value !== "favorites" || !isPickerOptionSelected(value)) return;
+  const fallback = favoriteDbOptions.value[0];
+  if (fallback) onDbTypeChange(fallback.value);
+}
+
+// Prefer "favorites" on open when it has visible entries. Plugin favorites only
+// become visible after the installed plugin list loads, hence the second call.
+function applyFavoritesCategoryDefault() {
+  if (!open.value || dialogStep.value !== "select") return;
+  if (dbPickerTouchedSinceOpen.value) return;
+  if (props.editConfig || props.prefillConfig || props.updatePrefill || props.pluginProvider) return;
+  if (selectedDbCategory.value !== "sql") return;
+  const favorites = favoriteDbOptions.value;
+  if (favorites.length === 0) return;
+  selectedDbCategory.value = "favorites";
+  // Keep "Next" usable right away: the reset default (mysql) may not be favorited.
+  if (!favorites.some((option) => isPickerOptionSelected(option.value))) onDbTypeChange(favorites[0]!.value);
 }
 
 function selectDbPickerView(view: DbPickerView) {
@@ -4294,8 +4310,7 @@ const tlsCapableDatabaseTypes = new Set<DatabaseType>([
   "zookeeper",
   "tdengine",
 ]);
-const supportsNativeSqlServerEncryption = computed(() => form.value.db_type === "sqlserver" && !sqlServerUsesLegacyCompatibility(form.value));
-const supportsTlsToggle = computed(() => supportsNativeSqlServerEncryption.value || tlsCapableDatabaseTypes.has(form.value.db_type) || supportsMysqlTlsTab(form.value.db_type, selectedType.value));
+const supportsTlsToggle = computed(() => tlsCapableDatabaseTypes.has(form.value.db_type) || supportsMysqlTlsTab(form.value.db_type, selectedType.value));
 const supportsCaCertificatePath = computed(() => form.value.db_type === "clickhouse" || form.value.db_type === "victoriametrics" || form.value.db_type === "tdengine");
 const supportsGenericUrlParams = computed(() => form.value.db_type !== "manticoresearch" && form.value.db_type !== "hbase" && form.value.db_type !== "nebula");
 const bareMysqlProfiles = new Set(["doris", "selectdb", "oceanbase"]);
@@ -4695,20 +4710,18 @@ function databaseIdentifierCaseLabel(value: IdentifierCase): string {
 const visibleTestDatabaseInfo = computed<DatabaseConnectionInfo | null>(() => {
   const result = testResult.value;
   if (!result?.ok || !result.databaseInfo || !testedConfigFingerprint.value || !testedConfigId.value) return null;
-  if (editingId.value && savedDatabaseInfoTargetFingerprint.value && !matchesSavedDatabaseInfoTarget(editingId.value)) return null;
   try {
     const current = connectionConfigForSubmit(testedConfigId.value, testedGeneratedName.value);
-    return connectionDatabaseInfoFingerprint(current, form.value.name) === testedConfigFingerprint.value ? result.databaseInfo : null;
+    return connectionConfigFingerprint(current, form.value.name) === testedConfigFingerprint.value ? result.databaseInfo : null;
   } catch {
     return null;
   }
 });
 const visibleSavedDatabaseInfo = computed<DatabaseConnectionInfo | null>(() => {
   if (!savedDatabaseInfo.value || !savedDatabaseInfoFingerprint.value || !editingId.value) return null;
-  if (!matchesSavedDatabaseInfoTarget(editingId.value)) return null;
   try {
     const current = connectionConfigForSubmit(editingId.value, form.value.name);
-    return connectionDatabaseInfoFingerprint(current, form.value.name) === savedDatabaseInfoFingerprint.value ? savedDatabaseInfo.value : null;
+    return connectionConfigFingerprint(current, form.value.name) === savedDatabaseInfoFingerprint.value ? savedDatabaseInfo.value : null;
   } catch {
     return null;
   }
@@ -4765,16 +4778,6 @@ const sqlServerDriverMode = computed<"auto" | "legacy">(() => (sqlServerUsesLega
 const sqlServerAuthMode = computed(() => sqlServerAuthentication(form.value.url_params));
 const sqlServerWindowsAuthSelected = computed(() => sqlServerUsesWindowsAuthentication(form.value));
 const sqlServerWindowsAuthAvailable = isDesktop && isWindows();
-const sqlServerEncryptionSelection = computed(() => readSqlServerEncryption(form.value.url_params));
-const canSelectSqlServerLegacyDriver = computed(() => !sqlServerWindowsAuthSelected.value && (sqlServerDriverMode.value === "legacy" || sqlServerEncryptionSelection.value === "automatic" || sqlServerEncryptionSelection.value === "notRequired"));
-
-function updateSqlServerEncryption(value: unknown) {
-  if (!supportsNativeSqlServerEncryption.value) return;
-  if (value !== "automatic" && value !== "required" && value !== "notRequired") return;
-  if (value === "notRequired" && sqlServerWindowsAuthSelected.value) return;
-  form.value.url_params = setSqlServerEncryption(form.value.url_params, value);
-  resetTestState();
-}
 const sqlServerWindowsTrustServerCertState = computed(() => sqlServerTrustServerCertificate(form.value.url_params));
 const sqlServerWindowsTrustServerCert = computed<boolean>({
   get: () => sqlServerWindowsTrustServerCertState.value === "trust",
@@ -4800,7 +4803,6 @@ const sqlServerWindowsCertHostName = computed<string>({
 const sqlServerAuthError = computed(() => {
   if (form.value.db_type !== "sqlserver") return "";
   if (sqlServerAuthMode.value === "invalid") return t("connection.sqlServerAuthInvalid");
-  if (supportsNativeSqlServerEncryption.value && sqlServerEncryptionSelection.value === "invalid") return t("connection.sqlServerEncryptionInvalidHint");
   if (!sqlServerWindowsAuthSelected.value) return "";
   if (!sqlServerWindowsAuthAvailable) return t("connection.sqlServerWindowsAuthUnsupported");
   if (sqlServerDriverMode.value === "legacy") return t("connection.sqlServerWindowsAuthNativeOnly");
@@ -4991,8 +4993,7 @@ function goToConnectionStep(value = selectedType.value) {
 }
 
 function backToDatabasePicker() {
-  const category = dbCategoryForOption(selectedType.value);
-  if (category) selectedDbCategory.value = category;
+  syncSelectedDbCategoryForOption(selectedType.value);
   dialogStep.value = "select";
   resetTestState();
 }
@@ -5027,7 +5028,6 @@ async function testConnection() {
   const submittedSourceName = form.value.name;
   try {
     config = connectionConfigForSubmit(editingId.value || draftTestConnectionId.value);
-    const submittedFingerprint = connectionConfigFingerprint(config, submittedSourceName);
     await ensureRequiredAgentDriverInstalled(config);
     await ensureRequiredGaussdbMJdbcRuntime(config);
     await ensureRequiredJdbcxDriverInstalled(config);
@@ -5038,19 +5038,6 @@ async function testConnection() {
     if (config.db_type === "mongodb" && /legacy driver/i.test(result.message)) {
       mongoDriverMode.value = "legacy";
       successfulConfig = connectionConfigForSubmit(config.id, config.name);
-    }
-    const variant = result.oracleConnectVariant;
-    const activeDraftId = editingId.value || draftTestConnectionId.value;
-    if (variant && variant !== config.oracle_connection_type && usesStructuredOracleConnectVariant(config) && activeDraftId === config.id) {
-      try {
-        const current = connectionConfigForSubmit(activeDraftId, config.name);
-        if (connectionConfigFingerprint(current, form.value.name) === submittedFingerprint) {
-          form.value.oracle_connection_type = variant;
-          successfulConfig = { ...config, oracle_connection_type: variant };
-        }
-      } catch {
-        // The user can leave the draft temporarily invalid while a test is running.
-      }
     }
     applySuccessfulConnectionTest(result, successfulConfig, submittedSourceName);
     void persistSuccessfulConnectionTest(result, successfulConfig, submittedSourceName, runId);
@@ -5105,7 +5092,7 @@ async function testConnection() {
     }
     const rawMessage = initialRawMessage;
     const message = config ? connectionErrorWithDriverUpdateHint(config, rawMessage) : rawMessage;
-    const shouldShowSqlServerLegacyMode = config?.db_type === "sqlserver" && !sqlServerUsesLegacyCompatibility(config) && !sqlServerUsesWindowsAuthentication(config) && readSqlServerEncryption(config.url_params) !== "required" && isSqlServerTlsHandshakeFailure(message);
+    const shouldShowSqlServerLegacyMode = config?.db_type === "sqlserver" && !sqlServerUsesLegacyCompatibility(config) && !sqlServerUsesWindowsAuthentication(config) && isSqlServerTlsHandshakeFailure(message);
     if (shouldShowSqlServerLegacyMode) {
       configTab.value = "advanced";
     }
@@ -5426,13 +5413,7 @@ function connectionConfigForSshTunnelTest(id: string): ConnectionConfig {
   return config;
 }
 
-function normalizeCurrentConnectionTimeouts(config: ConnectionConfig): void {
-  const settings = settingsStore.editorSettings;
-  normalizeConnectionTimeouts(config, settings.globalConnectTimeoutSecs, settings.globalQueryTimeoutSecs, settings.globalWriteTimeoutSecs, settings.globalIdleDisconnectSecs, settings.globalKeepaliveIntervalSecs);
-}
-
 function connectionConfigForSubmit(id: string, generatedName = "", validatePluginRequired = true): ConnectionConfig {
-  if (supportsNativeSqlServerEncryption.value && sqlServerEncryptionSelection.value === "invalid") throw new Error(t("connection.sqlServerEncryptionInvalidHint"));
   let config: LegacyConnectionConfig;
   let preserveExistingShowDatabaseLinks = false;
   if (isPluginConnection.value) {
@@ -5584,7 +5565,7 @@ function connectionConfigForSubmit(id: string, generatedName = "", validatePlugi
     oracleOciClientPathReminded.value = true;
     toast(t("connection.oracleOciClientPathMissing"), 5000);
   }
-  normalizeCurrentConnectionTimeouts(config);
+  normalizeConnectionTimeouts(config, editGlobalConnectTimeoutSecs.value, editGlobalQueryTimeoutSecs.value, editGlobalWriteTimeoutSecs.value, editGlobalIdleDisconnectSecs.value, editGlobalKeepaliveIntervalSecs.value);
   if (config.db_type === "manticoresearch") {
     config.url_params = "";
   }
@@ -5853,8 +5834,6 @@ function connectionConfigForSubmit(id: string, generatedName = "", validatePlugi
   }
   if (config.db_type !== "redis") {
     config.redis_connection_mode = undefined;
-    config.redis_auth_mode = undefined;
-    config.redis_password_provided = undefined;
     config.redis_sentinel_master = undefined;
     config.redis_sentinel_nodes = undefined;
     config.redis_sentinel_username = undefined;
@@ -5898,31 +5877,7 @@ function connectionConfigForSubmit(id: string, generatedName = "", validatePlugi
     config.redis_sentinel_tls = undefined;
     config.redis_cluster_nodes = undefined;
   }
-  if (config.db_type !== "redis" || config.redis_connection_mode !== "sentinel") {
-    config.redis_sentinel_auth_mode = undefined;
-    config.redis_sentinel_password_provided = undefined;
-  }
   if (config.db_type === "redis") {
-    if (!editingId.value && !config.username && !config.password) config.redis_auth_mode ??= "none";
-    if (!editingId.value && config.redis_connection_mode === "sentinel" && !config.redis_sentinel_username && !config.redis_sentinel_password) {
-      config.redis_sentinel_auth_mode ??= "none";
-    }
-    if (config.redis_auth_mode === "none") {
-      config.username = "";
-      config.password = "";
-      config.redis_password_provided = undefined;
-    } else if (config.redis_auth_mode === "password") {
-      config.username = "";
-    }
-    if (config.redis_connection_mode === "sentinel") {
-      if (config.redis_sentinel_auth_mode === "none") {
-        config.redis_sentinel_username = "";
-        config.redis_sentinel_password = "";
-        config.redis_sentinel_password_provided = undefined;
-      } else if (config.redis_sentinel_auth_mode === "password") {
-        config.redis_sentinel_username = "";
-      }
-    }
     config.redis_key_separator = config.redis_key_separator?.trim() ?? ":";
     config.redis_key_filter = config.redis_key_filter?.trim() || undefined;
     const scanSize = Number(config.redis_scan_page_size);
@@ -6994,6 +6949,11 @@ function resetForm(options: { preservePickerState?: boolean } = {}) {
   form.value = defaultForm();
   redisKeyTemplatesText.value = "";
   resetConnectionNoteVisibilityDraft(connectionNoteVisibilityDraft, settingsStore.editorSettings.sidebarShowConnectionNotes);
+  editGlobalConnectTimeoutSecs.value = settingsStore.editorSettings.globalConnectTimeoutSecs;
+  editGlobalQueryTimeoutSecs.value = settingsStore.editorSettings.globalQueryTimeoutSecs;
+  editGlobalWriteTimeoutSecs.value = settingsStore.editorSettings.globalWriteTimeoutSecs;
+  editGlobalIdleDisconnectSecs.value = settingsStore.editorSettings.globalIdleDisconnectSecs;
+  editGlobalKeepaliveIntervalSecs.value = settingsStore.editorSettings.globalKeepaliveIntervalSecs;
   editRedisValuePreviewLimitKiB.value = settingsStore.editorSettings.redisValuePreviewLimitKiB;
   selectedTransportLayerId.value = null;
   draggedTransportLayerId.value = null;
@@ -7177,6 +7137,7 @@ function applyConnectionPrefill(draft: ConnectionDeepLinkDraft) {
 watch(
   open,
   (value) => {
+    dbPickerTouchedSinceOpen.value = false;
     if (!value) {
       const draftId = editingId.value ? null : draftTestConnectionId.value;
       submittedAutoCreatePrefillKey.value = null;
@@ -7191,6 +7152,7 @@ watch(
       resetForm();
       if (props.prefillConfig) applyConnectionPrefill(props.prefillConfig);
     }
+    applyFavoritesCategoryDefault();
     void loadInstalledPlugins().then(() => {
       if (!open.value) return;
       if (props.editConfig?.db_type === "plugin" && props.editConfig.plugin_id && props.editConfig.plugin_connection_provider) {
@@ -7205,6 +7167,7 @@ watch(
       } else if (!props.prefillConfig) {
         applyRequestedPluginProvider(props.pluginProvider);
       }
+      applyFavoritesCategoryDefault();
     });
     if (!props.prefillConfig?.oneTime) {
       void loadJdbcDrivers();
@@ -7501,6 +7464,36 @@ function validateTransportLayers(config: LegacyConnectionConfig) {
   });
 }
 
+function clampWriteTimeoutInput(event: Event, target: "global" | "connection") {
+  const input = event.target as HTMLInputElement;
+  if (input.value === "") return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= MAX_QUERY_TIMEOUT_SECS) return;
+  input.value = String(MAX_QUERY_TIMEOUT_SECS);
+  if (target === "global") editGlobalWriteTimeoutSecs.value = MAX_QUERY_TIMEOUT_SECS;
+  else form.value.write_timeout_secs = MAX_QUERY_TIMEOUT_SECS;
+}
+
+function clampQueryTimeoutInput(event: Event, target: "global" | "connection") {
+  const input = event.target as HTMLInputElement;
+  if (input.value === "") return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= MAX_QUERY_TIMEOUT_SECS) return;
+  input.value = String(MAX_QUERY_TIMEOUT_SECS);
+  if (target === "global") editGlobalQueryTimeoutSecs.value = MAX_QUERY_TIMEOUT_SECS;
+  else form.value.query_timeout_secs = MAX_QUERY_TIMEOUT_SECS;
+}
+
+function clampConnectTimeoutInput(event: Event, target: "global" | "connection") {
+  const input = event.target as HTMLInputElement;
+  if (input.value === "") return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= MAX_CONNECT_TIMEOUT_SECS) return;
+  input.value = String(MAX_CONNECT_TIMEOUT_SECS);
+  if (target === "global") editGlobalConnectTimeoutSecs.value = MAX_CONNECT_TIMEOUT_SECS;
+  else form.value.connect_timeout_secs = MAX_CONNECT_TIMEOUT_SECS;
+}
+
 function clampIdleTimeoutInput(event: Event) {
   const input = event.target as HTMLInputElement;
   if (input.value === "") return;
@@ -7508,6 +7501,60 @@ function clampIdleTimeoutInput(event: Event) {
   if (!Number.isFinite(value) || value <= MAX_IDLE_TIMEOUT_SECS) return;
   input.value = String(MAX_IDLE_TIMEOUT_SECS);
   form.value.idle_timeout_secs = MAX_IDLE_TIMEOUT_SECS;
+}
+
+function clampIdleDisconnectInput(event: Event, target: "global" | "connection") {
+  const input = event.target as HTMLInputElement;
+  if (input.value === "") return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= MAX_IDLE_DISCONNECT_SECS) return;
+  input.value = String(MAX_IDLE_DISCONNECT_SECS);
+  if (target === "global") editGlobalIdleDisconnectSecs.value = MAX_IDLE_DISCONNECT_SECS;
+  else form.value.idle_disconnect_secs = MAX_IDLE_DISCONNECT_SECS;
+}
+
+function clampKeepaliveIntervalInput(event: Event, target: "global" | "connection") {
+  const input = event.target as HTMLInputElement;
+  if (input.value === "") return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= MAX_KEEPALIVE_INTERVAL_SECS) return;
+  input.value = String(MAX_KEEPALIVE_INTERVAL_SECS);
+  if (target === "global") editGlobalKeepaliveIntervalSecs.value = MAX_KEEPALIVE_INTERVAL_SECS;
+  else form.value.keepalive_interval_secs = MAX_KEEPALIVE_INTERVAL_SECS;
+}
+
+async function persistGlobalTimeoutDrafts() {
+  const nextConnect = normalizeGlobalConnectTimeoutSecs(editGlobalConnectTimeoutSecs.value);
+  const nextQuery = normalizeGlobalQueryTimeoutSecs(editGlobalQueryTimeoutSecs.value);
+  const nextWrite = normalizeGlobalWriteTimeoutSecs(editGlobalWriteTimeoutSecs.value);
+  const nextIdleDisconnect = normalizeGlobalIdleDisconnectSecs(editGlobalIdleDisconnectSecs.value);
+  const nextKeepalive = normalizeGlobalKeepaliveIntervalSecs(editGlobalKeepaliveIntervalSecs.value);
+  editGlobalConnectTimeoutSecs.value = nextConnect;
+  editGlobalQueryTimeoutSecs.value = nextQuery;
+  editGlobalWriteTimeoutSecs.value = nextWrite;
+  editGlobalIdleDisconnectSecs.value = nextIdleDisconnect;
+  editGlobalKeepaliveIntervalSecs.value = nextKeepalive;
+  const connectChanged = nextConnect !== normalizeGlobalConnectTimeoutSecs(settingsStore.editorSettings.globalConnectTimeoutSecs);
+  const queryChanged = nextQuery !== normalizeGlobalQueryTimeoutSecs(settingsStore.editorSettings.globalQueryTimeoutSecs);
+  const writeChanged = nextWrite !== normalizeGlobalWriteTimeoutSecs(settingsStore.editorSettings.globalWriteTimeoutSecs);
+  const idleDisconnectChanged = nextIdleDisconnect !== normalizeGlobalIdleDisconnectSecs(settingsStore.editorSettings.globalIdleDisconnectSecs);
+  const keepaliveChanged = nextKeepalive !== normalizeGlobalKeepaliveIntervalSecs(settingsStore.editorSettings.globalKeepaliveIntervalSecs);
+  if (!connectChanged && !queryChanged && !writeChanged && !idleDisconnectChanged && !keepaliveChanged) return;
+  settingsStore.updateEditorSettings({
+    globalConnectTimeoutSecs: nextConnect,
+    globalQueryTimeoutSecs: nextQuery,
+    globalWriteTimeoutSecs: nextWrite,
+    globalIdleDisconnectSecs: nextIdleDisconnect,
+    globalKeepaliveIntervalSecs: nextKeepalive,
+  });
+  await settingsStore.persistEditorSettings();
+  await store.applyGlobalTimeouts({
+    connectTimeoutSecs: connectChanged ? nextConnect : undefined,
+    queryTimeoutSecs: queryChanged ? nextQuery : undefined,
+    writeTimeoutSecs: writeChanged ? nextWrite : undefined,
+    idleDisconnectSecs: idleDisconnectChanged ? nextIdleDisconnect : undefined,
+    keepaliveIntervalSecs: keepaliveChanged ? nextKeepalive : undefined,
+  });
 }
 
 async function persistGlobalRedisValuePreviewLimit() {
@@ -7549,26 +7596,9 @@ function startSavedConnection(config: ConnectionConfig) {
 }
 
 function validateConnectionUpdateTarget() {
-  if (editingId.value && editingTarget) {
-    const { id, fingerprint, inheritedTimeouts, oracleMode } = editingTarget;
+  if (editingId.value && editingTargetFingerprint !== undefined) {
     const current = store.getConfig(editingId.value);
-    if (!current || current.id !== id) throw new Error(t("navigationPreferences.connectionUnavailable"));
-    if (connectionConfigFingerprint(current) !== fingerprint) {
-      const effective = { ...current };
-      normalizeCurrentConnectionTimeouts(effective);
-      const comparable = { ...current };
-      // The saved row may refresh inherited seconds or learn a successful
-      // connection mode while the dialog is editing the same endpoint.
-      for (const [inherit, seconds] of inheritedTimeoutFields) {
-        if (Object.prototype.hasOwnProperty.call(inheritedTimeouts, seconds) && current[inherit] === true && current[seconds] === effective[seconds]) {
-          comparable[seconds] = inheritedTimeouts[seconds];
-        }
-      }
-      if (oracleMode && usesStructuredOracleConnectVariant(current)) {
-        comparable.oracle_connection_type = oracleMode.value;
-      }
-      if (connectionConfigFingerprint(comparable) !== fingerprint) throw new Error(t("navigationPreferences.connectionUnavailable"));
-    }
+    if (!current || connectionConfigFingerprint(current) !== editingTargetFingerprint) throw new Error(t("navigationPreferences.connectionUnavailable"));
   }
   const update = props.updatePrefill ?? appliedConnectionUpdate;
   if (!update) return;
@@ -7601,20 +7631,15 @@ async function save(options: SaveConnectionOptions = {}): Promise<boolean> {
       await ensureRequiredAgentDriverInstalled(updated);
       await ensureRequiredGaussdbMJdbcRuntime(updated);
       validateConnectionUpdateTarget();
+      await persistGlobalTimeoutDrafts();
       await persistGlobalRedisValuePreviewLimit();
       validateConnectionUpdateTarget();
-      normalizeCurrentConnectionTimeouts(updated);
-      updated.edit_revision = editingTarget?.editRevision;
       const previousVisibility = navigationVisibilityFields.map((field) => (field === "show_system_schemas" ? store.getConfig(updated.id)?.[field] === true : JSON.stringify(store.getConfig(updated.id)?.[field])));
-      const persisted = await store.updateConnection(updated, {
-        ...visibilityOptions,
-        oracleModeChanged: updated.db_type === "oracle" && initialOracleConnectionType !== undefined ? (updated.oracle_connection_type || "service_name") !== initialOracleConnectionType : undefined,
-        rememberRedisSession: updated.db_type === "redis" && updated.save_password === true && initialRedisSavePassword === false,
-      });
+      const persisted = await store.updateConnection(updated, visibilityOptions);
       if (!persisted) throw new Error(t("navigationPreferences.connectionUnavailable"));
-      savedConfig = updated.db_type === "oracle" ? { ...persisted } : { ...updated };
+      savedConfig = { ...updated };
       for (const field of navigationVisibilityFields) Object.assign(savedConfig, { [field]: persisted[field] });
-      rememberEditingTarget(persisted);
+      editingTargetFingerprint = connectionConfigFingerprint(persisted);
       applySavedNavigationVisibility(savedConfig);
       connectionSaved = true;
       if (changedSqlSaveDirectory !== undefined) {
@@ -7629,13 +7654,13 @@ async function save(options: SaveConnectionOptions = {}): Promise<boolean> {
       const config = withSavedDatabaseInfo(connectionConfigForSubmit(draftTestConnectionId.value), databaseInfoForSave);
       await ensureRequiredAgentDriverInstalled(config);
       await ensureRequiredGaussdbMJdbcRuntime(config);
+      await persistGlobalTimeoutDrafts();
       await persistGlobalRedisValuePreviewLimit();
-      normalizeCurrentConnectionTimeouts(config);
       await store.addConnection(config, selectedConnectionGroupId.value);
       savedConfig = config;
       const persisted = store.getConfig(config.id) ?? config;
       for (const field of navigationVisibilityFields) Object.assign(savedConfig, { [field]: persisted[field] });
-      rememberEditingTarget(persisted);
+      editingTargetFingerprint = connectionConfigFingerprint(persisted);
       applySavedNavigationVisibility(savedConfig);
       connectionSaved = true;
       await persistConnectionNoteVisibilityDraft();
@@ -8216,7 +8241,7 @@ function openExternalUrl(url: string) {
           <div class="connection-db-picker-body min-h-0 flex flex-1 flex-col gap-3 overflow-hidden sm:flex-row sm:gap-4">
             <nav data-connection-category-nav class="flex shrink-0 gap-1 overflow-x-auto border-b px-0.5 pt-0.5 pb-2.5 sm:w-40 sm:flex-col sm:overflow-y-auto sm:border-b-0 sm:border-r sm:py-0.5 sm:pr-3.5" :aria-label="t('connection.databaseCategories')">
               <button
-                v-for="category in dbCategories"
+                v-for="category in pickerCategories"
                 :key="category.key"
                 type="button"
                 class="connection-db-category-option shrink-0 whitespace-nowrap rounded-[4px] px-3 py-2 text-left text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-full"
@@ -8235,47 +8260,79 @@ function openExternalUrl(url: string) {
                 <h3 v-if="isDbSearchActive" class="text-sm font-medium">{{ category.title }}</h3>
 
                 <div v-if="dbPickerView === 'icon'" class="connection-db-picker-grid grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-5">
-                  <button
-                    v-for="opt in category.options"
-                    :key="opt.value"
-                    type="button"
-                    :title="opt.label"
-                    class="connection-db-picker-option group flex min-h-24 flex-col items-center justify-center gap-2 rounded-[4px] border bg-background/70 p-3 text-center transition hover:border-primary/40 hover:bg-muted/40 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    :class="isPickerOptionSelected(opt.value) ? 'dbx-tile-selected shadow-sm' : 'border-border'"
-                    :aria-pressed="isPickerOptionSelected(opt.value)"
-                    @click="onDbTypeChange(opt.value)"
-                    @dblclick="goToConnectionStep(opt.value)"
-                  >
-                    <span class="flex h-10 w-10 items-center justify-center rounded-xl bg-muted/60 transition group-hover:bg-background">
-                      <PluginIcon v-if="opt.plugin" :plugin-id="opt.pluginId || ''" :icon="opt.pluginIcon" class="h-6 w-6" />
-                      <DatabaseIcon v-else :db-type="iconTypeMap[opt.value] || opt.value" class="h-6 w-6" />
-                    </span>
-                    <span class="flex min-h-8 max-w-full items-center justify-center">
-                      <span class="line-clamp-2 text-sm leading-4 font-medium">{{ opt.label }}</span>
-                    </span>
-                  </button>
+                  <div v-for="opt in category.options" :key="opt.value" class="group relative">
+                    <button
+                      type="button"
+                      :title="opt.label"
+                      class="connection-db-picker-option group/card flex h-full min-h-24 w-full flex-col items-center justify-center gap-2 rounded-[4px] border bg-background/70 p-3 text-center transition hover:border-primary/40 hover:bg-muted/40 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      :data-db-option="opt.value"
+                      :class="isPickerOptionSelected(opt.value) ? 'dbx-tile-selected shadow-sm' : 'border-border'"
+                      :aria-pressed="isPickerOptionSelected(opt.value)"
+                      @click="selectDbTypeFromPicker(opt.value)"
+                      @dblclick="goToConnectionStep(opt.value)"
+                    >
+                      <span class="flex h-10 w-10 items-center justify-center rounded-xl bg-muted/60 transition group-hover/card:bg-background">
+                        <PluginIcon v-if="opt.plugin" :plugin-id="opt.pluginId || ''" :icon="opt.pluginIcon" class="h-6 w-6" />
+                        <DatabaseIcon v-else :db-type="iconTypeMap[opt.value] || opt.value" class="h-6 w-6" />
+                      </span>
+                      <span class="flex min-h-8 max-w-full items-center justify-center">
+                        <span class="line-clamp-2 text-sm leading-4 font-medium">{{ opt.label }}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="connection-db-favorite-toggle absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground/70 transition hover:bg-muted hover:text-amber-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      :class="isFavoriteDb(opt.value) ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100'"
+                      :data-favorite-db="opt.value"
+                      :aria-pressed="isFavoriteDb(opt.value)"
+                      :aria-label="favoriteDbActionLabel(opt)"
+                      :title="favoriteDbActionLabel(opt)"
+                      @click.stop="toggleFavoriteDb(opt.value)"
+                      @dblclick.stop
+                    >
+                      <Star class="h-4 w-4" :class="isFavoriteDb(opt.value) ? 'fill-amber-400 text-amber-400' : undefined" />
+                    </button>
+                  </div>
                 </div>
 
                 <div v-else class="grid gap-2">
-                  <button
-                    v-for="opt in category.options"
-                    :key="opt.value"
-                    type="button"
-                    class="connection-db-picker-option flex items-center gap-3 rounded-[4px] border bg-background px-3 py-2 text-left transition hover:border-primary/40 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    :class="isPickerOptionSelected(opt.value) ? 'dbx-tile-selected' : 'border-border'"
-                    :aria-pressed="isPickerOptionSelected(opt.value)"
-                    @click="onDbTypeChange(opt.value)"
-                    @dblclick="goToConnectionStep(opt.value)"
-                  >
-                    <PluginIcon v-if="opt.plugin" :plugin-id="opt.pluginId || ''" :icon="opt.pluginIcon" class="h-5 w-5 shrink-0" />
-                    <DatabaseIcon v-else :db-type="iconTypeMap[opt.value] || opt.value" class="h-5 w-5 shrink-0" />
-                    <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ opt.label }}</span>
-                    <span v-if="isDbSearchActive" class="text-xs text-muted-foreground">{{ category.title }}</span>
-                  </button>
+                  <div v-for="opt in category.options" :key="opt.value" class="group relative">
+                    <button
+                      type="button"
+                      class="connection-db-picker-option flex w-full items-center gap-3 rounded-[4px] border bg-background px-3 py-2 pr-12 text-left transition hover:border-primary/40 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      :data-db-option="opt.value"
+                      :class="isPickerOptionSelected(opt.value) ? 'dbx-tile-selected' : 'border-border'"
+                      :aria-pressed="isPickerOptionSelected(opt.value)"
+                      @click="selectDbTypeFromPicker(opt.value)"
+                      @dblclick="goToConnectionStep(opt.value)"
+                    >
+                      <PluginIcon v-if="opt.plugin" :plugin-id="opt.pluginId || ''" :icon="opt.pluginIcon" class="h-5 w-5 shrink-0" />
+                      <DatabaseIcon v-else :db-type="iconTypeMap[opt.value] || opt.value" class="h-5 w-5 shrink-0" />
+                      <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ opt.label }}</span>
+                      <span v-if="isDbSearchActive" class="text-xs text-muted-foreground">{{ category.title }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="connection-db-favorite-toggle absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground/70 transition hover:bg-muted hover:text-amber-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      :class="isFavoriteDb(opt.value) ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100'"
+                      :data-favorite-db="opt.value"
+                      :aria-pressed="isFavoriteDb(opt.value)"
+                      :aria-label="favoriteDbActionLabel(opt)"
+                      :title="favoriteDbActionLabel(opt)"
+                      @click.stop="toggleFavoriteDb(opt.value)"
+                      @dblclick.stop
+                    >
+                      <Star class="h-4 w-4" :class="isFavoriteDb(opt.value) ? 'fill-amber-400 text-amber-400' : undefined" />
+                    </button>
+                  </div>
                 </div>
               </section>
 
-              <div v-if="!hasDbPickerResults" class="rounded-xl border border-dashed py-12 text-center text-sm text-muted-foreground">
+              <div v-if="!hasDbPickerResults && isFavoritesCategorySelected" class="rounded-xl border border-dashed py-12 text-center text-sm text-muted-foreground">
+                <p>{{ t("connection.noFavoriteDatabases") }}</p>
+                <p class="mt-1 px-6 text-xs">{{ t("connection.favoriteDatabasesHint") }}</p>
+              </div>
+              <div v-if="!hasDbPickerResults && !isFavoritesCategorySelected" class="rounded-xl border border-dashed py-12 text-center text-sm text-muted-foreground">
                 {{ t("connection.noDatabaseMatches") }}
               </div>
             </div>
@@ -9249,15 +9306,14 @@ function openExternalUrl(url: string) {
                         <Label :class="connectionLabelClass">{{ t("connection.redisSentinelMaster") }}</Label>
                         <Input v-model="form.redis_sentinel_master" class="col-span-3" placeholder="mymaster" />
                       </div>
-                      <RedisAuthFields
-                        v-model:mode="form.redis_sentinel_auth_mode"
-                        v-model:username="form.redis_sentinel_username"
-                        v-model:password="form.redis_sentinel_password"
-                        v-model:password-provided="form.redis_sentinel_password_provided"
-                        :label="t('connection.redisSentinelAuth')"
-                        :assume-no-auth="!editingId || (form.save_password === true && passwordViewerEnabled)"
-                        :drafts="redisSentinelAuthDrafts"
-                      />
+                      <div class="grid grid-cols-4 items-center gap-4">
+                        <Label :class="connectionLabelClass">{{ t("connection.redisSentinelUser") }}</Label>
+                        <Input v-model="form.redis_sentinel_username" class="col-span-3" />
+                      </div>
+                      <div class="grid grid-cols-4 items-center gap-4">
+                        <Label :class="connectionLabelClass">{{ t("connection.redisSentinelPassword") }}</Label>
+                        <PasswordInput v-model="form.redis_sentinel_password" class="col-span-3" />
+                      </div>
                       <div class="grid grid-cols-4 items-center gap-4">
                         <Label :class="connectionLabelSmallClass">{{ t("connection.redisSentinelTls") }}</Label>
                         <label class="col-span-3 inline-flex items-center gap-2">
@@ -9277,15 +9333,14 @@ function openExternalUrl(url: string) {
                         />
                       </div>
                     </template>
-                    <RedisAuthFields
-                      v-model:mode="form.redis_auth_mode"
-                      v-model:username="form.username"
-                      v-model:password="form.password"
-                      v-model:password-provided="form.redis_password_provided"
-                      :label="t('connection.redisDataAuth')"
-                      :assume-no-auth="!editingId || (form.save_password === true && passwordViewerEnabled)"
-                      :drafts="redisDataAuthDrafts"
-                    />
+                    <div class="grid grid-cols-4 items-center gap-4">
+                      <Label :class="connectionLabelClass">{{ t("connection.user") }}</Label>
+                      <Input v-model="form.username" class="col-span-3" placeholder="default" />
+                    </div>
+                    <div class="grid grid-cols-4 items-center gap-4">
+                      <Label :class="connectionLabelClass">{{ t("connection.password") }}</Label>
+                      <PasswordInput v-model="form.password" class="col-span-3" :placeholder="t('connection.databasePlaceholder')" />
+                    </div>
                     <SavePasswordCheckbox v-model="form.save_password" />
                     <div class="grid grid-cols-4 items-center gap-4">
                       <Label :class="connectionLabelSmallClass">{{ t("connection.redisKeySeparator") }}</Label>
@@ -10220,7 +10275,7 @@ function openExternalUrl(url: string) {
                       <Label :class="connectionLabelSmallClass">{{ t("connection.driverMode") }}</Label>
                       <div class="col-span-3 flex items-center gap-2">
                         <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'outline' : 'default'" :disabled="agentInstallRunning" @click="setSqlServerDriverMode('auto')">{{ t("connection.mongoDriverAuto") }}</Button>
-                        <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'default' : 'outline'" :disabled="agentInstallRunning || !canSelectSqlServerLegacyDriver" @click="setSqlServerDriverMode('legacy')">{{ t("connection.mongoDriverLegacy") }}</Button>
+                        <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'default' : 'outline'" :disabled="agentInstallRunning || sqlServerWindowsAuthSelected" @click="setSqlServerDriverMode('legacy')">{{ t("connection.mongoDriverLegacy") }}</Button>
                         <Tooltip>
                           <TooltipTrigger as-child>
                             <CircleHelp class="h-3.5 w-3.5 cursor-help text-muted-foreground hover:text-foreground" />
@@ -10616,14 +10671,13 @@ function openExternalUrl(url: string) {
                         <button
                           type="button"
                           class="h-7 rounded-sm px-3 text-sm transition-colors"
-                          :class="oracleMode === 'tns' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
-                          :aria-pressed="oracleMode === 'tns'"
+                          :class="form.oracle_connection_type === 'tns' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+                          :aria-pressed="form.oracle_connection_type === 'tns'"
                           @click="form.oracle_connection_type = 'tns'"
                         >
                           TNS
                         </button>
                       </div>
-                      <p v-if="oracleVariantDescription" class="col-span-3 col-start-2 break-all font-mono text-xs text-muted-foreground">{{ oracleVariantDescription }}</p>
                     </div>
 
                     <div v-if="shouldShowAgentDriverInstallHint" class="grid grid-cols-4 items-center gap-4">
@@ -10841,22 +10895,7 @@ function openExternalUrl(url: string) {
 
             <TabsContent v-if="supportsTlsToggle" value="tls" class="m-0 flex min-h-0 flex-1 flex-col overflow-hidden">
               <div class="connection-form-body grid min-h-0 flex-1 scroll-pb-6 gap-4 overflow-y-auto overflow-x-hidden pt-4 pr-2 pb-6">
-                <div v-if="supportsNativeSqlServerEncryption" class="grid grid-cols-4 items-start gap-4">
-                  <Label for="sqlserver-encryption" :class="connectionLabelSmallPaddedClass">{{ t("connection.sqlServerEncryption") }}</Label>
-                  <div class="col-span-3 space-y-1.5">
-                    <Select :model-value="sqlServerEncryptionSelection" @update:model-value="updateSqlServerEncryption">
-                      <SelectTrigger id="sqlserver-encryption" class="w-full"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="automatic">{{ t("connection.sqlServerEncryptionAutomatic") }}</SelectItem>
-                        <SelectItem value="required">{{ t("connection.sqlServerEncryptionRequired") }}</SelectItem>
-                        <SelectItem value="notRequired" :disabled="sqlServerWindowsAuthSelected">{{ t("connection.sqlServerEncryptionNotRequired") }}</SelectItem>
-                        <SelectItem v-if="sqlServerEncryptionSelection === 'invalid'" value="invalid" disabled>{{ t("connection.sqlServerEncryptionInvalid") }}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <p v-if="sqlServerEncryptionSelection === 'invalid'" class="text-xs text-destructive">{{ t("connection.sqlServerEncryptionInvalidHint") }}</p>
-                  </div>
-                </div>
-                <div v-else-if="!supportsPostgresTlsOptions && !supportsMysqlTlsOptions && form.db_type !== 'consul'" class="grid grid-cols-4 items-center gap-4">
+                <div v-if="!supportsPostgresTlsOptions && !supportsMysqlTlsOptions && form.db_type !== 'consul'" class="grid grid-cols-4 items-center gap-4">
                   <Label :class="connectionLabelSmallClass">SSL/TLS</Label>
                   <label class="col-span-3 flex items-center gap-2 cursor-pointer">
                     <input type="checkbox" v-model="tlsEnabled" class="mr-0" />
@@ -11519,66 +11558,83 @@ function openExternalUrl(url: string) {
                 </div>
                 <section class="connection-advanced-section grid content-start gap-4 rounded-lg border p-4">
                   <h3 class="text-base font-bold">{{ t("connection.advancedConnectionBehavior") }}</h3>
-                  <div class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
-                    <div class="flex min-w-0 items-center gap-1">
-                      <Label for="connection-connect-timeout" :class="connectionLabelSmallClass">{{ t("connection.connectTimeout") }}</Label>
-                      <HelpTooltip :label="t('connection.globalConnectTimeoutHint')" content-class="max-w-[280px]" />
+                  <div class="grid grid-cols-4 items-center gap-4">
+                    <Label :class="connectionLabelSmallClass">{{ t("connection.connectTimeout") }}</Label>
+                    <div class="connection-timeout-options col-span-3 grid gap-2">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.connect_timeout_inherit === true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="connect-timeout-global" v-model="form.connect_timeout_inherit" type="radio" name="connect-timeout-scope" :value="true" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <div class="flex min-w-0 flex-1 items-center gap-1">
+                            <label for="connect-timeout-global" class="min-w-0 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useGlobalQueryTimeout')">{{ t("connection.useGlobalQueryTimeout") }}</label>
+                            <HelpTooltip :label="t('connection.globalConnectTimeoutHint')" content-class="max-w-[280px]">
+                              {{ t("connection.globalConnectTimeoutHint") }}
+                            </HelpTooltip>
+                          </div>
+                        </div>
+                        <Input v-model.number="editGlobalConnectTimeoutSecs" type="number" min="1" :max="MAX_CONNECT_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.connect_timeout_inherit !== true" @input="clampConnectTimeoutInput($event, 'global')" />
+                      </div>
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.connect_timeout_inherit !== true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="connect-timeout-connection" v-model="form.connect_timeout_inherit" type="radio" name="connect-timeout-scope" :value="false" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <label for="connect-timeout-connection" class="min-w-0 flex-1 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useConnectionQueryTimeout')">{{ t("connection.useConnectionQueryTimeout") }}</label>
+                        </div>
+                        <Input v-model.number="form.connect_timeout_secs" type="number" min="1" :max="MAX_CONNECT_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.connect_timeout_inherit === true" @input="clampConnectTimeoutInput($event, 'connection')" />
+                      </div>
                     </div>
-                    <ConnectionTimeoutSelect
-                      v-model="form.connect_timeout_secs"
-                      v-model:inherit="form.connect_timeout_inherit"
-                      input-id="connection-connect-timeout"
-                      hint-id="connection-connect-timeout-hint"
-                      :label="t('connection.connectTimeout')"
-                      :global-value="settingsStore.editorSettings.globalConnectTimeoutSecs"
-                      :min="1"
-                      :max="MAX_CONNECT_TIMEOUT_SECS"
-                      :presets="[5, 10, 30, 60, 120, 300]"
-                      class="col-span-3"
-                    />
-                    <span id="connection-connect-timeout-hint" class="sr-only">{{ t("connection.globalConnectTimeoutHint") }}</span>
                   </div>
                   <!-- query_timeout_secs only feeds the database query pipeline
                      (dataGrid/queryStore); plugin connections like SSH never
-                     consume it, so the generic timeout would only suggest a
+                     consume it, so the generic radio would only suggest a
                      budget the provider cannot honor. -->
-                  <div v-if="!isPluginConnection" class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
-                    <div class="flex min-w-0 items-center gap-1">
-                      <Label for="connection-query-timeout" :class="connectionLabelSmallClass">{{ t("connection.queryTimeout") }}</Label>
-                      <HelpTooltip :label="t('connection.globalQueryTimeoutHint')" content-class="max-w-[280px]" />
+                  <div v-if="!isPluginConnection" class="grid grid-cols-4 items-center gap-4">
+                    <Label :class="connectionLabelSmallClass">{{ t("connection.queryTimeout") }}</Label>
+                    <div class="connection-timeout-options col-span-3 grid gap-2">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.query_timeout_inherit === true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="query-timeout-global" v-model="form.query_timeout_inherit" type="radio" name="query-timeout-scope" :value="true" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <div class="flex min-w-0 flex-1 items-center gap-1">
+                            <label for="query-timeout-global" class="min-w-0 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useGlobalQueryTimeout')">{{ t("connection.useGlobalQueryTimeout") }}</label>
+                            <HelpTooltip :label="t('connection.globalQueryTimeoutHint')" content-class="max-w-[280px]">
+                              {{ t("connection.globalQueryTimeoutHint") }}
+                            </HelpTooltip>
+                          </div>
+                        </div>
+                        <Input v-model.number="editGlobalQueryTimeoutSecs" type="number" min="0" :max="MAX_QUERY_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.query_timeout_inherit !== true" @input="clampQueryTimeoutInput($event, 'global')" />
+                      </div>
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.query_timeout_inherit !== true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="query-timeout-connection" v-model="form.query_timeout_inherit" type="radio" name="query-timeout-scope" :value="false" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <label for="query-timeout-connection" class="min-w-0 flex-1 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useConnectionQueryTimeout')">{{ t("connection.useConnectionQueryTimeout") }}</label>
+                        </div>
+                        <Input v-model.number="form.query_timeout_secs" type="number" min="0" :max="MAX_QUERY_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.query_timeout_inherit === true" @input="clampQueryTimeoutInput($event, 'connection')" />
+                      </div>
                     </div>
-                    <ConnectionTimeoutSelect
-                      v-model="form.query_timeout_secs"
-                      v-model:inherit="form.query_timeout_inherit"
-                      input-id="connection-query-timeout"
-                      hint-id="connection-query-timeout-hint"
-                      :label="t('connection.queryTimeout')"
-                      :global-value="settingsStore.editorSettings.globalQueryTimeoutSecs"
-                      :min="0"
-                      :max="MAX_QUERY_TIMEOUT_SECS"
-                      :presets="[0, 30, 60, 300, 600, 1800, 3600]"
-                      class="col-span-3"
-                    />
-                    <span id="connection-query-timeout-hint" class="sr-only">{{ t("connection.globalQueryTimeoutHint") }}</span>
                   </div>
-                  <div v-if="!isPluginConnection" class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
-                    <div class="flex min-w-0 items-center gap-1">
-                      <Label for="connection-write-timeout" :class="connectionLabelSmallClass">{{ t("connection.writeTimeout") }}</Label>
-                      <HelpTooltip :label="t('connection.writeTimeoutHint')" content-class="max-w-[280px]" />
+                  <div v-if="!isPluginConnection" class="grid grid-cols-4 items-center gap-4">
+                    <Label :class="connectionLabelSmallClass">
+                      <span class="inline-flex items-center gap-1">{{ t("connection.writeTimeout") }} <HelpTooltip :label="t('connection.writeTimeoutHint')" content-class="max-w-[280px]" /></span>
+                    </Label>
+                    <div class="connection-timeout-options col-span-3 grid gap-2">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.write_timeout_inherit === true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="write-timeout-global" v-model="form.write_timeout_inherit" type="radio" name="write-timeout-scope" :value="true" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <div class="flex min-w-0 flex-1 items-center gap-1">
+                            <label for="write-timeout-global" class="min-w-0 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useGlobalQueryTimeout')">{{ t("connection.useGlobalQueryTimeout") }}</label>
+                            <HelpTooltip :label="t('connection.globalWriteTimeoutHint')" content-class="max-w-[280px]">
+                              {{ t("connection.globalWriteTimeoutHint") }}
+                            </HelpTooltip>
+                          </div>
+                        </div>
+                        <Input v-model.number="editGlobalWriteTimeoutSecs" type="number" min="0" :max="MAX_QUERY_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.write_timeout_inherit !== true" @input="clampWriteTimeoutInput($event, 'global')" />
+                      </div>
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.write_timeout_inherit !== true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="write-timeout-connection" v-model="form.write_timeout_inherit" type="radio" name="write-timeout-scope" :value="false" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <label for="write-timeout-connection" class="min-w-0 flex-1 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useConnectionQueryTimeout')">{{ t("connection.useConnectionQueryTimeout") }}</label>
+                        </div>
+                        <Input v-model.number="form.write_timeout_secs" type="number" min="0" :max="MAX_QUERY_TIMEOUT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.write_timeout_inherit === true" @input="clampWriteTimeoutInput($event, 'connection')" />
+                      </div>
                     </div>
-                    <ConnectionTimeoutSelect
-                      v-model="form.write_timeout_secs"
-                      v-model:inherit="form.write_timeout_inherit"
-                      input-id="connection-write-timeout"
-                      hint-id="connection-write-timeout-hint"
-                      :label="t('connection.writeTimeout')"
-                      :global-value="settingsStore.editorSettings.globalWriteTimeoutSecs"
-                      :min="0"
-                      :max="MAX_QUERY_TIMEOUT_SECS"
-                      :presets="[0, 30, 60, 300, 600, 1800, 3600]"
-                      class="col-span-3"
-                    />
-                    <span id="connection-write-timeout-hint" class="sr-only">{{ t("connection.writeTimeoutHint") }}</span>
                   </div>
                   <div v-if="!isPluginConnection" class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
                     <Label :class="connectionLabelSmallClass">{{ t("connection.schemaChangeTimeout") }}</Label>
@@ -11596,48 +11652,58 @@ function openExternalUrl(url: string) {
                   </div>
                   <!-- 空闲自动断开由后端在连接池层面实现，所有方言均适用，故不做方言门控：
                      即使上面的「空闲超时」被 v-show 隐藏，这里也要展示。 -->
-                  <div class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
-                    <div class="flex min-w-0 items-center gap-1">
-                      <Label for="connection-idle-disconnect" :class="connectionLabelSmallClass">{{ t("connection.idleDisconnect") }}</Label>
-                      <HelpTooltip :label="t('connection.globalIdleDisconnectHint')" content-class="max-w-[280px]" />
+                  <div class="grid grid-cols-4 items-center gap-4">
+                    <Label :class="connectionLabelSmallClass">
+                      <span class="inline-flex items-center gap-1">{{ t("connection.idleDisconnect") }} <HelpTooltip :label="t('connection.idleDisconnectHint')" content-class="max-w-[280px]" /></span>
+                    </Label>
+                    <div class="connection-timeout-options col-span-3 grid gap-2">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.idle_disconnect_inherit === true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="idle-disconnect-global" v-model="form.idle_disconnect_inherit" type="radio" name="idle-disconnect-scope" :value="true" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <div class="flex min-w-0 flex-1 items-center gap-1">
+                            <label for="idle-disconnect-global" class="min-w-0 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useGlobalQueryTimeout')">{{ t("connection.useGlobalQueryTimeout") }}</label>
+                            <HelpTooltip :label="t('connection.globalIdleDisconnectHint')" content-class="max-w-[280px]">
+                              {{ t("connection.globalIdleDisconnectHint") }}
+                            </HelpTooltip>
+                          </div>
+                        </div>
+                        <Input v-model.number="editGlobalIdleDisconnectSecs" type="number" min="0" :max="MAX_IDLE_DISCONNECT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.idle_disconnect_inherit !== true" @input="clampIdleDisconnectInput($event, 'global')" />
+                      </div>
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.idle_disconnect_inherit !== true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="idle-disconnect-connection" v-model="form.idle_disconnect_inherit" type="radio" name="idle-disconnect-scope" :value="false" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <label for="idle-disconnect-connection" class="min-w-0 flex-1 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useConnectionQueryTimeout')">{{ t("connection.useConnectionQueryTimeout") }}</label>
+                        </div>
+                        <Input v-model.number="form.idle_disconnect_secs" type="number" min="0" :max="MAX_IDLE_DISCONNECT_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.idle_disconnect_inherit === true" @input="clampIdleDisconnectInput($event, 'connection')" />
+                      </div>
+                      <p v-if="idleDisconnectKeepaliveWarning" class="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-xs leading-5 text-amber-700 dark:text-amber-400">
+                        {{ t("connection.idleDisconnectKeepaliveWarning") }}
+                      </p>
                     </div>
-                    <ConnectionTimeoutSelect
-                      v-model="form.idle_disconnect_secs"
-                      v-model:inherit="form.idle_disconnect_inherit"
-                      input-id="connection-idle-disconnect"
-                      hint-id="connection-idle-disconnect-hint"
-                      :label="t('connection.idleDisconnect')"
-                      :global-value="settingsStore.editorSettings.globalIdleDisconnectSecs"
-                      :min="0"
-                      :max="MAX_IDLE_DISCONNECT_SECS"
-                      :presets="[0, 60, 300, 900, 1800, 3600]"
-                      :zero-label="t('common.disabled')"
-                      class="col-span-3"
-                    />
-                    <span id="connection-idle-disconnect-hint" class="sr-only">{{ t("connection.globalIdleDisconnectHint") }}</span>
-                    <p v-if="idleDisconnectKeepaliveWarning" class="col-span-3 col-start-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-xs leading-5 text-amber-700 dark:text-amber-400">
-                      {{ t("connection.idleDisconnectKeepaliveWarning") }}
-                    </p>
                   </div>
-                  <div class="grid grid-cols-4 items-center gap-x-4 gap-y-1">
-                    <div class="flex min-w-0 items-center gap-1">
-                      <Label for="connection-keepalive-interval" :class="connectionLabelSmallClass">{{ t("connection.keepaliveInterval") }}</Label>
-                      <HelpTooltip :label="t('connection.globalKeepaliveIntervalHint')" content-class="max-w-[280px]" />
+                  <div class="grid grid-cols-4 items-center gap-4">
+                    <Label :class="connectionLabelSmallClass">{{ t("connection.keepaliveInterval") }}</Label>
+                    <div class="connection-timeout-options col-span-3 grid gap-2">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.keepalive_interval_inherit === true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="keepalive-interval-global" v-model="form.keepalive_interval_inherit" type="radio" name="keepalive-interval-scope" :value="true" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <div class="flex min-w-0 flex-1 items-center gap-1">
+                            <label for="keepalive-interval-global" class="min-w-0 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useGlobalQueryTimeout')">{{ t("connection.useGlobalQueryTimeout") }}</label>
+                            <HelpTooltip :label="t('connection.globalKeepaliveIntervalHint')" content-class="max-w-[280px]">
+                              {{ t("connection.globalKeepaliveIntervalHint") }}
+                            </HelpTooltip>
+                          </div>
+                        </div>
+                        <Input v-model.number="editGlobalKeepaliveIntervalSecs" type="number" min="0" :max="MAX_KEEPALIVE_INTERVAL_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.keepalive_interval_inherit !== true" @input="clampKeepaliveIntervalInput($event, 'global')" />
+                      </div>
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2 py-1.5" :class="form.keepalive_interval_inherit !== true ? 'border-primary/60 bg-background' : 'border-border bg-muted/30 text-muted-foreground'">
+                        <div class="flex min-w-0 flex-auto items-center gap-2">
+                          <input id="keepalive-interval-connection" v-model="form.keepalive_interval_inherit" type="radio" name="keepalive-interval-scope" :value="false" class="h-3.5 w-3.5 shrink-0 accent-primary" />
+                          <label for="keepalive-interval-connection" class="min-w-0 flex-1 cursor-pointer whitespace-normal break-words text-xs" :title="t('connection.useConnectionQueryTimeout')">{{ t("connection.useConnectionQueryTimeout") }}</label>
+                        </div>
+                        <Input v-model.number="form.keepalive_interval_secs" type="number" min="0" :max="MAX_KEEPALIVE_INTERVAL_SECS" step="1" class="h-7 min-w-20 flex-[1_0_5rem]" :disabled="form.keepalive_interval_inherit === true" @input="clampKeepaliveIntervalInput($event, 'connection')" />
+                      </div>
                     </div>
-                    <ConnectionTimeoutSelect
-                      v-model="form.keepalive_interval_secs"
-                      v-model:inherit="form.keepalive_interval_inherit"
-                      input-id="connection-keepalive-interval"
-                      hint-id="connection-keepalive-interval-hint"
-                      :label="t('connection.keepaliveInterval')"
-                      :global-value="settingsStore.editorSettings.globalKeepaliveIntervalSecs"
-                      :min="0"
-                      :max="MAX_KEEPALIVE_INTERVAL_SECS"
-                      :presets="[0, 15, 30, 60, 120, 300]"
-                      :zero-label="t('common.disabled')"
-                      class="col-span-3"
-                    />
-                    <span id="connection-keepalive-interval-hint" class="sr-only">{{ t("connection.globalKeepaliveIntervalHint") }}</span>
                   </div>
                   <div v-if="form.db_type === 'etcd'" class="grid grid-cols-4 items-center gap-x-4 gap-y-1 border-t pt-4">
                     <Label for="connection-etcd-grpc-max-inbound" :class="connectionLabelSmallClass">{{ t("connection.etcdGrpcMaxInbound") }}</Label>
@@ -12682,6 +12748,11 @@ html.dbx-legacy-webview.dark .connection-transport-layer-option--selected:hover 
 /* Group padding reduces the label space; keep short labels on one line. */
 .connection-dialog-content .connection-advanced-section > .grid.grid-cols-4 {
   grid-template-columns: minmax(7.5rem, 1fr) repeat(3, minmax(0, 1fr));
+}
+
+/* Size timeout choices by the available form width, not the viewport. */
+.connection-timeout-options {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
 }
 
 .connection-advanced-section > .grid > [data-slot="label"] {

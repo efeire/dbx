@@ -13,6 +13,7 @@ const props = defineProps<{
   visibleColumnIndex: number;
   selected?: boolean;
   searchMatch?: boolean;
+  searchCurrentMatch?: boolean;
   dark?: boolean;
   frozen?: boolean;
   frozenSeparator?: boolean;
@@ -80,10 +81,19 @@ const emit = defineEmits<{
 <template>
   <div
     class="data-grid-header-cell shrink-0 px-2 py-1.5 border-r border-border whitespace-nowrap hover:bg-gray-200 dark:hover:bg-gray-800 select-none relative overflow-hidden"
-    :class="[dark && 'data-grid-header-cell--dark', selected && 'data-grid-header-cell--selected', searchMatch && 'bg-amber-500/20 ring-1 ring-inset ring-amber-500/40', frozen && 'data-grid-header-cell--frozen', frozenSeparator && 'data-grid-header-cell--frozen-separator', dragClass]"
+    :class="[
+      dark && 'data-grid-header-cell--dark',
+      selected && 'data-grid-header-cell--selected',
+      frozen && 'data-grid-header-cell--frozen',
+      frozenSeparator && 'data-grid-header-cell--frozen-separator',
+      searchMatch && 'data-grid-header-cell--search-match',
+      searchCurrentMatch && 'data-grid-header-cell--search-current-match',
+      dragClass,
+    ]"
     :style="columnStyle"
     :data-grid-column-index="actualColumnIndex"
     :data-visible-col-index="visibleColumnIndex"
+    :data-search-match="searchCurrentMatch ? 'current' : searchMatch ? 'match' : undefined"
     @pointerdown="emit('pointerdown', $event)"
     @click.capture="emit('clickCapture', $event)"
     @click="emit('click', $event)"
@@ -149,8 +159,8 @@ const emit = defineEmits<{
       <span data-column-header-actions class="contents"><slot name="actions" /></span>
     </span>
 
-    <span v-if="showTypeLine" data-grid-header-type-line class="data-grid-header-metadata relative block truncate font-normal" :class="[typeClass, { invisible: !columnType }]" :title="columnType || undefined" :aria-hidden="columnType ? undefined : true">{{ columnType || emptyMetadataLine }}</span>
-    <span v-if="showCommentLine" data-grid-header-comment-line class="data-grid-header-metadata relative block truncate font-normal text-muted-foreground" :class="{ invisible: !columnComment }" :title="columnComment || undefined" :aria-hidden="columnComment ? undefined : true">{{
+    <span v-if="showTypeLine" data-grid-header-type-line class="relative data-grid-header-metadata block truncate font-normal" :class="[typeClass, { invisible: !columnType }]" :title="columnType || undefined" :aria-hidden="columnType ? undefined : true">{{ columnType || emptyMetadataLine }}</span>
+    <span v-if="showCommentLine" data-grid-header-comment-line class="relative data-grid-header-metadata block truncate font-normal text-muted-foreground" :class="{ invisible: !columnComment }" :title="columnComment || undefined" :aria-hidden="columnComment ? undefined : true">{{
       columnComment || emptyMetadataLine
     }}</span>
     <div data-column-resize-handle class="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-primary/30" @mousedown.stop="emit('resizeStart', $event)" @click.stop.prevent @dblclick.stop="emit('autoFit')" />
@@ -198,6 +208,27 @@ const emit = defineEmits<{
 
 .data-grid-header-cell--dark.data-grid-header-cell--frozen-separator {
   border-right: 2px solid rgb(100, 116, 139) !important;
+}
+
+.data-grid-header-cell--search-match {
+  background-color: var(--data-grid-cell-search-bg, rgb(253, 245, 184)) !important;
+  box-shadow: inset 0 0 0 1px rgba(234, 179, 8, 0.45);
+}
+
+.data-grid-header-cell--dark.data-grid-header-cell--search-match {
+  background-color: var(--data-grid-cell-search-bg, rgb(72, 57, 8)) !important;
+  box-shadow: inset 0 0 0 1px rgba(239, 177, 0, 0.45);
+}
+
+.data-grid-header-cell--search-current-match {
+  background-color: var(--data-grid-cell-current-search-bg, rgb(254, 240, 138)) !important;
+  box-shadow: inset 0 0 0 2px var(--data-grid-cell-current-search-border, rgba(234, 179, 8, 0.9));
+}
+
+.data-grid-header-cell--dark.data-grid-header-cell--search-current-match {
+  background-color: var(--data-grid-cell-current-search-bg, rgb(116, 87, 0)) !important;
+  box-shadow: inset 0 0 0 2px var(--data-grid-cell-current-search-border, rgb(239, 177, 0));
+  color: rgb(254, 249, 195);
 }
 </style>
 

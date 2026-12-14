@@ -238,7 +238,7 @@ const nextLoadCount = computed(() => Math.min(props.pageSize ?? 200, Math.max(0,
     </DynamicScroller>
     <div v-else class="divide-y">
       <template v-for="row in resultRows" :key="row.id">
-        <div v-if="row.isHeader" class="flex items-center justify-between border-b bg-muted/40 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <div v-if="row.isHeader" class="flex items-center justify-between border-b bg-muted/40 px-4 py-1.5 text-px-11 font-semibold uppercase tracking-wide text-muted-foreground">
           <span>{{ props.getResultCategoryLabel(row.category) }}</span
           ><span>{{ row.count.toLocaleString() }}</span>
         </div>

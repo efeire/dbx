@@ -52,7 +52,6 @@ import EditorSearchPanel from "./EditorSearchPanel.vue";
 import { useQuerySearchScope } from "@/composables/useQuerySearchScope";
 import EditorGotoLinePanel from "./EditorGotoLinePanel.vue";
 import SqlExecutionTargetPicker from "./SqlExecutionTargetPicker.vue";
-import DangerConfirmDialog from "./DangerConfirmDialog.vue";
 import DelimitedListDialog from "./DelimitedListDialog.vue";
 import TableStructurePeekDialog from "./TableStructurePeekDialog.vue";
 import type { TableStructurePeekInsertKind } from "./TableStructurePeekDialog.vue";
@@ -63,6 +62,7 @@ import { clearRememberedFocusedQueryEditorView, focusedQueryEditorView, queryEdi
 import { loadObjectMetadataFacet } from "@/lib/metadata/objectMetadataCache";
 import { structurePeekPanelId, structurePeekZIndexesByOrder } from "@/lib/editor/structurePeekPanel";
 import { createQueryEditorNativeSelectionGuard, parkEditorNativeSelection, type EditorNativeSelectionPark } from "@/lib/editor/queryEditorNativeSelection";
+import { createQueryEditorMultilineImeExtension } from "@/lib/editor/queryEditorMultilineIme";
 import SnippetQuickAddDialog from "./SnippetQuickAddDialog.vue";
 import CodeSnapshotDialog from "@/components/codeSnapshot/CodeSnapshotDialog.vue";
 import ClipboardCompareDialog from "./ClipboardCompareDialog.vue";
@@ -87,6 +87,7 @@ import { enabledSqlParameterSyntaxes, resolveSqlVariableSyntaxToggles } from "@/
 
 import { createQueryEditorExecutionViewportOwnership, isQueryEditorPositionVisible, locateCursorForGutterExecution } from "@/lib/editor/queryEditorExecutionViewport";
 import { mapQueryEditorFormatSelection } from "@/lib/editor/queryEditorFormatSelection";
+import { mapDataGripSelectionUsingWorker } from "@/lib/sql/sqlFormatterWorker";
 import { joinQueryEditorLines } from "@/lib/editor/queryEditorJoinLines";
 
 import { resolveSqlSingleQuoteKeyAction } from "@/lib/sql/sqlQuoteCaret";
@@ -103,7 +104,7 @@ import { isOracleCompletionDatabase } from "@/lib/sql/oracleCompletionSession";
 import { sqlCompletionContextFromSemantic, sqlSemanticSelectStarIsOnlyProjection, sqlSemanticSelectStarQualifierSql, sqlSemanticSelectStarTableSources } from "@/lib/sql/semantic/completion";
 import { buildSqlSemanticModel } from "@/lib/sql/semantic/model";
 
-import { sqlObjectNavigationSourceKind, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
+import { isSqlRoutineCallNavigationCandidate, sqlObjectNavigationSourceKind, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
 
 import { resolveEditorThemeColors } from "@/lib/editor/editorThemeSettings";
 import { EDITOR_FONT_FAMILY_CSS_VAR, EDITOR_FONT_SIZE_CSS_VAR, editorDiagnosticColors, editorThemeAppearanceFor, loadEditorTheme, editorFontTheme, sqlCompletionTheme } from "@/lib/editor/editorThemes";
@@ -127,6 +128,7 @@ import { buildSqlShortcutExecutionSql, enabledSqlShortcutActions, resolveSqlShor
 import { resolveSqlShortcutTableToken } from "@/lib/sql/sqlShortcutTableTarget";
 import { normalizeShortcutSettings, shortcutToCodeMirrorKey } from "@/lib/editor/shortcutRegistry";
 import { matchesShortcut } from "@/lib/editor/keyboardShortcuts";
+import { createCapsLockShiftShortcutHandler, needsCapsLockShiftGuard, type CapsLockShiftShortcutBinding } from "@/lib/editor/capsLockShiftShortcut";
 import { trimmedSelectionLayer } from "@/lib/editor/codemirrorTrimmedSelectionLayer";
 import { highlightActiveCursorLineGutter } from "@/lib/editor/codemirrorActiveLineGutter";
 import { editorClipboardLineEndingsExtension } from "@/lib/editor/editorClipboardLineEndings";
@@ -165,10 +167,12 @@ import { createQueryEditorLineCommentShortcutBindings } from "@/lib/editor/query
 import { createQueryEditorSelectionCaseShortcutBindings } from "@/lib/editor/queryEditorSelectionCaseShortcut";
 import { createQueryEditorExecutionShortcutBindings, createQueryEditorExecutionShortcutHandler, createQueryEditorPostCompositionKeyGuard } from "@/lib/editor/queryEditorExecutionShortcut";
 import { createQueryEditorImeSyllableSpaceGuard } from "@/lib/editor/queryEditorImeSyllableSpaceGuard";
-import { supportsPlDebugRoutine, supportsQueryEditorBlockComments, supportsSqlInListPaste } from "@/lib/database/databaseFeatureSupport";
+import { isSchemaAware, isSingleDatabase, supportsPlDebugRoutine, supportsQueryEditorBlockComments, supportsSqlInListPaste, supportsTableImport } from "@/lib/database/databaseFeatureSupport";
+import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAccess";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { launchPlDebugFromEditor } from "@/components/debug/plDebugLaunch";
-import { normalizeLocateCandidate, queryContextObjectRoute, queryTableCandidateAtSqlPosition, resolveQueryContextCandidateDatabase, resolveQueryContextObjectTarget, type QueryContextObjectAction } from "@/lib/sql/queryCursorTableTarget";
+import { extractQualifiedIdentifierPartsAt, normalizeLocateCandidate, queryContextObjectRoute, queryTableCandidateAtSqlPosition, resolveQueryContextCandidateDatabase, resolveQueryContextObjectTarget, type QueryContextObjectAction } from "@/lib/sql/queryCursorTableTarget";
+import type { SqlImportTableOriginContext } from "@/lib/import/verifyEditorTableImportTarget";
 import * as api from "@/lib/backend/api";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { isMacOS } from "@/lib/backend/platform";
@@ -236,6 +240,7 @@ const emit = defineEmits<{
   viewTableData: [target: SqlObjectNavigationTarget];
   viewTableDdl: [target: SqlObjectNavigationTarget];
   editTableStructure: [target: SqlObjectNavigationTarget];
+  importTableData: [target: SqlObjectNavigationTarget, origin?: SqlImportTableOriginContext];
   openObjectSource: [target: SqlObjectNavigationTarget, initialEditing: boolean];
   clickColumn: [columns: Array<{ name: string; table: string; schema?: string }>, error?: string | undefined];
   closeColumnPanel: [];
@@ -328,9 +333,6 @@ const {
   hasManualExecutionSelection,
   requestExecute,
   requestExecuteAll,
-  requestExecuteScript,
-  scriptConfirmationOpen,
-  confirmExecuteScript,
   requestExecuteInNewResultTab,
   onPickerActiveIndexChange,
   onPickerConfirm,
@@ -343,7 +345,6 @@ const {
   editorRef,
   settingsStore,
   executionViewportOwnership,
-  isSqlScript: () => queryEditorSelectionLanguage() === "sql",
   sqlStatementParameterOptions,
   supportsMultiRangeExecution: () => queryEditorSelectionLanguage() === "sql" && (!props.databaseType || supportsExecutionTargetPicker(props.databaseType) || props.databaseType === "mongodb"),
   setPreviewRange,
@@ -584,6 +585,8 @@ function insertStructurePeekValue(panel: StructurePeekPanelState, value: string,
 }
 
 const contextObjectTarget = ref<SqlObjectNavigationTarget | null>(null);
+const contextObjectOrigin = ref<SqlImportTableOriginContext | null>(null);
+const contextObjectIsRoutineCall = ref(false);
 
 interface SelectStarExpansionTarget {
   from: number;
@@ -1062,6 +1065,8 @@ function syncContextMenuStateAtEvent(currentView: EditorViewType, event: MouseEv
   clearScheduledPreviewContextRefresh();
   // 预览按“右键点击处”解析当前语句（执行按光标处），右键处与光标一致时才直觉一致。
   syncContextMenuState(currentView, pos ?? undefined, pos ?? undefined);
+  contextObjectOrigin.value = null;
+  contextObjectIsRoutineCall.value = false;
   if (pos == null) {
     contextObjectTarget.value = null;
     return;
@@ -1100,6 +1105,15 @@ function syncContextMenuStateAtEvent(currentView: EditorViewType, event: MouseEv
     return;
   }
 
+  // Bound the slice so right-clicking in large SQL documents stays O(1) while still distinguishing routine calls from `INSERT INTO t(...)`.
+  const routineWindowFrom = Math.max(0, pos - 512);
+  const routineWindowTo = Math.min(sql.length, pos + 512);
+  contextObjectIsRoutineCall.value = isSqlRoutineCallNavigationCandidate(sql.slice(routineWindowFrom, routineWindowTo), pos - routineWindowFrom, resolveSqlDialectId(sqlCompletionDialectOptions()));
+
+  const rawParts = extractQualifiedIdentifierPartsAt(sql, pos);
+  const nameQuoted = rawParts[rawParts.length - 1]?.quoted === true;
+  const schemaQuoted = rawParts.length >= 3 || (rawParts.length === 2 && (!props.databaseType || isSchemaAware(props.databaseType) || isSingleDatabase(props.databaseType))) ? rawParts[rawParts.length - 2]?.quoted === true : false;
+
   // Right-click must stay instant: resolve from completion/tree caches and keep the legacy table fallback when metadata is unavailable.
   // Connection-root-schema engines (Oracle) key those caches by schema while the tab carries the
   // service name as its database, so align the candidate first or views resolve as tables (#15752).
@@ -1107,7 +1121,19 @@ function syncContextMenuStateAtEvent(currentView: EditorViewType, event: MouseEv
   const candidate = normalizeLocateCandidate(databaseCandidate, connectionStore.treeNodes, connectionStore.getConfig(props.connectionId));
   const tables = connectionStore.lookupLocalCompletionTables(candidate.connectionId, candidate.database, candidate.tableName, MAX_COMPLETION_TABLES, candidate.schema, props.catalog);
   const preferredSchema = props.schema ?? connectionStore.getConfig(props.connectionId)?.default_schema;
-  contextObjectTarget.value = resolveQueryContextObjectTarget(candidate, tables, preferredSchema);
+  const resolved = resolveQueryContextObjectTarget(candidate, tables, preferredSchema);
+  contextObjectTarget.value = {
+    ...resolved,
+    ...(nameQuoted ? { nameQuoted: true } : {}),
+    ...(schemaQuoted ? { schemaQuoted: true } : {}),
+  };
+  contextObjectOrigin.value = {
+    tabId: props.tabId,
+    connectionId: props.connectionId,
+    database: props.database,
+    schema: props.schema,
+    catalog: props.catalog,
+  };
 }
 
 function focusEditor() {
@@ -1124,7 +1150,8 @@ function executeFromContextMenu() {
 
 function executeAllFromContextMenu() {
   if (!canExecuteContextSql.value) return;
-  requestExecuteScript();
+  requestExecuteAll();
+  focusEditor();
 }
 
 function executeAllWithoutClientTimeout() {
@@ -1268,25 +1295,6 @@ function resyncCaretAfterPaste(view: EditorViewType) {
   });
 }
 
-function clampViewportAfterPaste(editor: EditorViewType) {
-  const doc = editor.state.doc;
-  const selection = editor.state.selection;
-  editor.requestMeasure({
-    key: clampViewportAfterPaste,
-    read: () => {
-      const viewportHeight = editor.scrollDOM.clientHeight;
-      if (view.value !== editor || editor.state.doc !== doc || !editor.state.selection.eq(selection) || viewportHeight <= 0) return null;
-      // CodeMirror reports block heights in scaled pixels; scrollTop uses CSS pixels.
-      // Exclude scrollPastEnd padding when keeping pasted content visible.
-      const lastLineBottom = (editor.documentPadding.top + editor.lineBlockAt(doc.length).bottom) / editor.scaleY;
-      return Math.max(0, lastLineBottom - viewportHeight);
-    },
-    write: (maxScrollTop) => {
-      if (maxScrollTop !== null && editor.scrollDOM.scrollTop > maxScrollTop) editor.scrollDOM.scrollTop = maxScrollTop;
-    },
-  });
-}
-
 /**
  * 粘贴时尝试把「源码里的字符串拼接 SQL」（Java/JS/Python 等）还原为普通 SQL。
  * 命中后自行插入并阻止默认粘贴；未命中返回 false，交给原有粘贴流程处理。
@@ -1357,6 +1365,13 @@ function openFindReplaceFromContextMenu() {
   openSearch();
 }
 
+function canImportTableDataForContextMenu(): boolean {
+  if (props.readOnly || props.hideExecutionControls || contextObjectIsRoutineCall.value || !props.connectionId || (!props.database && !contextObjectTarget.value?.database)) return false;
+  const connection = connectionStore.getConfig(props.connectionId);
+  const databaseType = effectiveDatabaseTypeForConnection(connection) ?? props.databaseType;
+  return supportsTableImport(databaseType) && !connectionIsEffectivelyReadOnly(connection);
+}
+
 function emitContextObjectAction(action: QueryContextObjectAction) {
   if (!contextObjectTarget.value) return;
   const route = queryContextObjectRoute(action, contextObjectTarget.value);
@@ -1371,6 +1386,24 @@ function emitContextObjectAction(action: QueryContextObjectAction) {
     case "editTableStructure":
       emit("editTableStructure", route.payload[0]);
       break;
+    case "importTableData": {
+      const target = route.payload[0];
+      if (contextObjectIsRoutineCall.value || (target.type != null && target.type !== "table")) return;
+      const origin =
+        contextObjectOrigin.value ??
+        (props.connectionId && props.database != null
+          ? {
+              tabId: props.tabId,
+              connectionId: props.connectionId,
+              database: props.database,
+              schema: props.schema,
+              catalog: props.catalog,
+            }
+          : undefined);
+      if (!origin) return;
+      emit("importTableData", target, origin);
+      return;
+    }
     case "openObjectSource":
       emit("openObjectSource", route.payload[0], route.payload[1]);
       break;
@@ -1560,6 +1593,7 @@ function getContextMenuState(): QueryEditorContextMenuState {
     hasExecutionSelection: !!view.value && hasManualExecutionSelection(view.value),
     previewContextSql: previewContextSql.value,
     contextObjectTarget: contextObjectTarget.value,
+    canImportTableData: canImportTableDataForContextMenu(),
     shortcuts: settingsStore.editorSettings.shortcuts,
     expandSelectStar: target ? () => void expandSelectStar(target) : undefined,
     canExplain: props.canExplain ?? (canExecuteContextSql.value && !props.readOnly && !props.hideExecutionControls),
@@ -1597,7 +1631,20 @@ let lastEditLocations: QueryEditorLastEditLocations | null = null;
 function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view"))["keymap"]) {
   const shortcuts = normalizeShortcutSettings(settingsStore.editorSettings.shortcuts);
   const Prec = codeMirrorRuntime.codeMirrorPrec;
-  const binding = (shortcut: string, run: (view: EditorViewType) => boolean, preventDefault = true) => (shortcut ? [{ key: shortcutToCodeMirrorKey(shortcut), preventDefault, run }] : []);
+  // Shift+字母绑定在 Caps Lock 下会被 CodeMirror 的 keymap 解析成无 Shift 的同名键（#16559），
+  // 这里留一份副本交给下面的 DOM 处理器按键位语义先分派。
+  const capsLockShiftBindings: CapsLockShiftShortcutBinding[] = [];
+  const binding = (shortcut: string, run: (view: EditorViewType) => boolean, preventDefault = true) => {
+    if (!shortcut) return [];
+    if (needsCapsLockShiftGuard(shortcut)) capsLockShiftBindings.push({ shortcut, run, preventDefault });
+    return [{ key: shortcutToCodeMirrorKey(shortcut), preventDefault, run }];
+  };
+  // 大小写类快捷键用 `KeyBinding.any` 按物理键位匹配，而 `any` 只在 keymap 名字探测全部失败后才运行：
+  // Caps Lock 开启时 Alt+Shift+U 会先被 Alt-u 抢走，所以它们也要进 Caps Lock 处理器。
+  const selectionCaseBindings = (shortcut: string, run: (view: EditorViewType) => boolean) => {
+    if (shortcut && needsCapsLockShiftGuard(shortcut)) capsLockShiftBindings.push({ shortcut, run, preventDefault: true });
+    return createQueryEditorSelectionCaseShortcutBindings(shortcut, run);
+  };
   // Keep the shortcut on the shared execution-mode path (selection priority + configured cursor/all target),
   // but bypass the picker so the keyboard shortcut always executes directly instead of popping a dialog.
   const executeBindings = props.hideExecutionControls
@@ -1612,7 +1659,7 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
     ? []
     : createQueryEditorExecutionShortcutBindings(
         shortcuts.executeAllSql,
-        () => requestExecuteScript(),
+        () => requestExecuteAll(),
         (currentView) => shouldBlockExecutionShortcut(undefined, currentView),
         () => !props.isExecuting,
       );
@@ -1669,7 +1716,9 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
     (action, currentView, event) => runSqlShortcutAction(action, currentView, event),
     () => props.databaseType,
   );
+  const capsLockShiftShortcutHandler = createCapsLockShiftShortcutHandler(capsLockShiftBindings);
   const combinedDomKeydownHandler = (event: KeyboardEvent, view: EditorViewType) => {
+    if (capsLockShiftShortcutHandler(event, view)) return true;
     if (executionShortcutHandler(event)) return true;
     if (replaceShortcutHandler(event)) return true;
     return sqlShortcutDomHandler(event, view);
@@ -1763,10 +1812,10 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
         ...binding(shortcuts.addNextSelectionOccurrence, addNextQueryEditorSelectionOccurrence),
         ...binding(shortcuts.selectAllSelectionOccurrences, selectAllQueryEditorSelectionOccurrences),
         ...binding(shortcuts.selectLineEnds, selectLineEnds),
-        ...createQueryEditorSelectionCaseShortcutBindings(shortcuts.uppercaseSelection, () => convertSelectedSqlCase("upper")),
-        ...createQueryEditorSelectionCaseShortcutBindings(shortcuts.lowercaseSelection, () => convertSelectedSqlCase("lower")),
-        ...createQueryEditorSelectionCaseShortcutBindings(shortcuts.toggleCaseSelection, () => convertSelectedSqlCase("toggle")),
-        ...createQueryEditorSelectionCaseShortcutBindings(shortcuts.convertNamingStyle, () => convertSelectedNamingStyle()),
+        ...selectionCaseBindings(shortcuts.uppercaseSelection, () => convertSelectedSqlCase("upper")),
+        ...selectionCaseBindings(shortcuts.lowercaseSelection, () => convertSelectedSqlCase("lower")),
+        ...selectionCaseBindings(shortcuts.toggleCaseSelection, () => convertSelectedSqlCase("toggle")),
+        ...selectionCaseBindings(shortcuts.convertNamingStyle, () => convertSelectedNamingStyle()),
         ...createQueryEditorLineCommentShortcutBindings(shortcuts.toggleLineComment, (view) => codeMirrorRuntime.codeMirrorToggleLineComment?.(view) ?? false),
         ...createQueryEditorLineCommentShortcutBindings(shortcuts.toggleLineCommentAndAdvance, toggleLineCommentAndAdvance),
         ...binding(shortcuts.toggleBlockComment, (view) => {
@@ -2140,6 +2189,7 @@ async function formatCurrentSql() {
   const source = originalState.sliceDoc(from, to);
   if (!source.trim()) return;
   const formatDialect = props.formatDialect ?? props.dialect ?? "generic";
+  const formatterOwner = `query-editor-format:${props.tabId ?? "current"}`;
 
   try {
     let formatted: string;
@@ -2173,9 +2223,15 @@ async function formatCurrentSql() {
           // contract for format-on-save, which must never fail), which turned
           // this command into a silent no-op. A thrown error reaches the
           // `formatError` toast below.
-          formatted = await formatSqlText(source, formatDialect, settingsStore.editorSettings.sqlFormatter, (diagnostic) => {
-            formatDiagnostic = diagnostic;
-          });
+          formatted = await formatSqlText(
+            source,
+            formatDialect,
+            settingsStore.editorSettings.sqlFormatter,
+            (diagnostic) => {
+              formatDiagnostic = diagnostic;
+            },
+            formatterOwner,
+          );
         }
       }
     }
@@ -2187,7 +2243,14 @@ async function formatCurrentSql() {
     // The semantic mapper's contract is SQL-only. Mongo shell, Elasticsearch,
     // JSON, and XML keep the replacement selection behavior used before the
     // SQL caret-preservation fix.
-    const replacementSelection = formattedAsSql ? mapQueryEditorFormatSelection(source, formatted, { anchor: selection.anchor - from, head: selection.head - from }, formatDialect) : formatsSelection ? { anchor: 0, head: formatted.length } : { anchor: formatted.length, head: formatted.length };
+    const replacementSelection = formattedAsSql
+      ? settingsStore.editorSettings.sqlFormatter.layoutStyle === "datagrip"
+        ? await mapDataGripSelectionUsingWorker(source, formatted, { anchor: selection.anchor - from, head: selection.head - from }, formatDialect, formatterOwner)
+        : mapQueryEditorFormatSelection(source, formatted, { anchor: selection.anchor - from, head: selection.head - from }, formatDialect)
+      : formatsSelection
+        ? { anchor: 0, head: formatted.length }
+        : { anchor: formatted.length, head: formatted.length };
+    if (view.value !== currentView || currentView.state !== originalState || currentView.state.sliceDoc(from, to) !== source) return;
     currentView.dispatch({
       changes: { from, to, insert: formatted },
       selection: { anchor: from + replacementSelection.anchor, head: from + replacementSelection.head },
@@ -2403,6 +2466,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
       ViewPlugin,
       EditorState,
       Prec,
+      Transaction,
       completionKeymap,
       history,
       historyKeymap,
@@ -2511,6 +2575,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
         // callback reads it, otherwise the gutter would trigger a full parse.
         statementBoundariesTrackingPlugin,
         createQueryEditorNativeSelectionGuard(ViewPlugin, { enabled: isTauriRuntime() && isMacOS(), inputHandler: EditorView.inputHandler, finalizeClipboardText: (text) => clipboardLineEndings(text) }),
+        createQueryEditorMultilineImeExtension({ EditorView, ViewPlugin, Prec, Transaction }),
         createQueryEditorImeSyllableSpaceGuard(ViewPlugin),
         initializedRuntime.runGutterComp.of(runStatementGutterExtension()),
         bookmarks.extension,
@@ -2669,10 +2734,6 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
             rememberFocusedQueryEditorView(update.view);
           }
           if (update.docChanged) {
-            const pasted = update.transactions.some((tr) => tr.isUserEvent("input.paste") || tr.isUserEvent(LARGE_PASTE_HISTORY_USER_EVENT));
-            if (pasted || (!update.state.doc.length && update.transactions.some((tr) => tr.isUserEvent("delete")))) {
-              documentState.cancelEditorViewportRestore();
-            }
             completion.invalidateRequests();
             updateLargeDocumentMode(update.view);
             searchPanelRef.value?.scheduleDocumentSearchUpdate();
@@ -2701,8 +2762,9 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
                 scheduleDeferredCompletionTrigger(update.view, recasedOnSpace ? " " : insertedText, removedText);
               }
             }
-            if (pasted) clampViewportAfterPaste(update.view);
-            if (update.transactions.some((tr) => tr.isUserEvent("input.paste"))) resyncCaretAfterPaste(update.view);
+            if (update.transactions.some((tr) => tr.isUserEvent("input.paste"))) {
+              resyncCaretAfterPaste(update.view);
+            }
           }
           if (update.selectionSet || update.docChanged) {
             syncEditorSelectionState(update.view);
@@ -2960,7 +3022,12 @@ watch(
 watch(
   () => (props.connectionId ? connectionStore.connectedIds.has(props.connectionId) : false),
   (connected) => {
-    if (connected) warmActiveTabConnection();
+    if (!connected) return;
+    warmActiveTabConnection();
+    // The setup-time prefetch ran while the tab's connection was still down and
+    // failed silently; retry now that connecting succeeded so the first
+    // keystroke sees warm table metadata instead of an empty local index.
+    prefetchCompletionTablesIfEnabled();
   },
 );
 
@@ -3555,7 +3622,6 @@ defineExpose({
   shouldBlockExecutionShortcut,
   requestExecute,
   requestExecuteAll,
-  requestExecuteScript,
   requestExecuteInNewResultTab,
   requestPreviewChanges,
   captureExecutionSnapshot,
@@ -3608,16 +3674,6 @@ defineExpose({
       <EditorGotoLinePanel ref="gotoLinePanelRef" :view="view" @open="searchPanelRef?.closeSearch()" />
     </div>
     <SqlExecutionTargetPicker v-if="pickerVisible" :candidates="pickerCandidates" :active-index="pickerActiveIndex" :anchor="pickerAnchor" @update:active-index="onPickerActiveIndexChange" @confirm="onPickerConfirm" @cancel="closePicker" />
-    <DangerConfirmDialog
-      v-if="scriptConfirmationOpen"
-      v-model:open="scriptConfirmationOpen"
-      :title="t('toolbar.executeAllSql')"
-      :message="t('editor.confirmFullScriptExecution')"
-      :confirm-label="t('toolbar.executeAllSql')"
-      :close-on-confirm="false"
-      initial-focus="cancel"
-      @confirm="confirmExecuteScript"
-    />
     <DelimitedListDialog v-model:open="delimitedListOpen" :selected-text="delimitedListSelectedText" @confirm="applyDelimitedListResult" />
     <TableStructurePeekDialog
       v-for="panel in structurePeekPanels"

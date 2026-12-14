@@ -3,11 +3,10 @@
 import { createApp, defineComponent, h, nextTick, ref, type Component } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
-import type { ConnectionConfig, ConnectionSaveOptions } from "@/types/database";
+import type { ConnectionConfig } from "@/types/database";
 
 const mocks = vi.hoisted(() => ({
   ensureConnected: vi.fn(),
-  preparePasswordRetirement: vi.fn().mockResolvedValue({ credentialRevision: "fixture-proof", runtimeReceipt: "fixture-runtime" }),
   retirePasswordAfterChange: vi.fn(),
   connect: vi.fn(),
   getConfig: vi.fn(),
@@ -159,7 +158,6 @@ vi.mock("@/components/ui/select", () => ({
 vi.mock("@/stores/connectionStore", () => ({
   useConnectionStore: () => ({
     ensureConnected: mocks.ensureConnected,
-    preparePasswordRetirement: mocks.preparePasswordRetirement,
     retirePasswordAfterChange: mocks.retirePasswordAfterChange,
     connect: mocks.connect,
     getConfig: mocks.getConfig,
@@ -214,8 +212,6 @@ const connection: ConnectionConfig = {
   port: 2881,
   username: "root",
   password: "",
-  edit_revision: "fixture-version",
-  password_retirement_proof: "fixture-proof",
 };
 
 const oracleConnection: ConnectionConfig = {
@@ -286,7 +282,6 @@ afterEach(() => {
   mocks.guardCancelled = false;
   mocks.guardWait = undefined;
   vi.clearAllMocks();
-  mocks.preparePasswordRetirement.mockReset().mockResolvedValue({ credentialRevision: "fixture-proof", runtimeReceipt: "fixture-runtime" });
   vi.unstubAllGlobals();
 });
 
@@ -344,13 +339,12 @@ describe("DatabaseUserAdmin connection identity", () => {
     findButton("userAdmin.applySql")!.click();
     await vi.waitFor(() => expect(mocks.executeMulti).toHaveBeenCalledTimes(1));
 
-    updateConnection!({ ...config, host: "new-host", password_retirement_proof: "different-proof" });
+    updateConnection!({ ...config, host: "new-host" });
     await nextTick();
     finish([{ columns: [], rows: [] }]);
     await vi.waitFor(() => expect(mocks.executeMulti).toHaveBeenCalledTimes(1));
 
-    expect(mocks.retirePasswordAfterChange).toHaveBeenCalledExactlyOnceWith(config.id, { credentialRevision: "fixture-proof", runtimeReceipt: "fixture-runtime" }, expect.any(Function));
-    expect(mocks.toast).not.toHaveBeenCalledWith("userAdmin.passwordChangedReconnect", 8000);
+    expect(mocks.retirePasswordAfterChange).not.toHaveBeenCalled();
   });
 
   it.each(["success", "unknown", "refused"] as const)("retains a late %s acknowledgement after cancel and stops the next Oracle grant", async (acknowledgement) => {
@@ -648,10 +642,9 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     expect(root!.textContent).toContain(`ALTER ROLE "fixture_self" IDENTIFIED BY 'fixture-new' REPLACE 'fixture-old';`);
     mocks.executeMulti.mockResolvedValueOnce([]);
     findButton("userAdmin.applySql")!.click();
-    await vi.waitFor(() => expect(mocks.retirePasswordAfterChange).toHaveBeenCalledWith("vastbase", { credentialRevision: "fixture-proof", runtimeReceipt: "fixture-runtime" }, expect.any(Function)));
+    await vi.waitFor(() => expect(mocks.retirePasswordAfterChange).toHaveBeenCalledWith("vastbase", expect.any(String)));
     await nextTick();
     expect(mocks.executeMulti.mock.invocationCallOrder[0]).toBeLessThan(mocks.retirePasswordAfterChange.mock.invocationCallOrder[0]);
-    expect(mocks.preparePasswordRetirement.mock.invocationCallOrder[0]).toBeLessThan(mocks.executeMulti.mock.invocationCallOrder[0]);
     expect(mocks.executeQuery).toHaveBeenCalledTimes(2);
     expect(mocks.ensureConnected).toHaveBeenCalledTimes(1);
     expect(root!.textContent).not.toContain("fixture-new");
@@ -663,7 +656,7 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     expect(JSON.stringify(trackedState)).not.toContain("fixture-old");
   });
 
-  it("keeps the reconnect notice when another window renames the login during the password change", async () => {
+  it("keeps the reconnect notice when the real store retires the changed password", async () => {
     const { createPinia, setActivePinia } = await import("pinia");
     const storage = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) });
@@ -674,17 +667,14 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     store.connections = [{ ...storeConfig }];
     store.connectedIds.add(storeConfig.id);
     mocks.disconnectDb.mockResolvedValue(undefined);
-    mocks.saveConnections.mockImplementation(async (_rows, _ids, options: ConnectionSaveOptions) =>
-      options.preparePasswordRetirement ? { runtimeReceipt: "fixture-runtime" } : { connection: { ...store.getConfig(storeConfig.id), password: "", save_password: false, edit_revision: "retired-version", password_retirement_proof: "retired-proof" }, runtimeRetired: true },
-    );
+    mocks.saveConnections.mockResolvedValue(undefined);
     mocks.sessionCredentialStatus.mockResolvedValue(true);
     mocks.forgetSessionCredential.mockResolvedValue(undefined);
     mocks.loadSchemaCache.mockResolvedValue(null);
     mocks.checkConnectionHealth.mockResolvedValue(true);
     mocks.ensureConnected.mockResolvedValue(undefined);
     mocks.executeQuery.mockImplementation(async (_id, _db, sql: string) => (!sql.startsWith("WITH target") ? { columns: ["user", "host", "plugin"], rows: [["fixture_self", "LOGIN", ""]] } : { columns: ["grant"], rows: [] }));
-    mocks.preparePasswordRetirement.mockImplementation((target) => store.preparePasswordRetirement(target));
-    mocks.retirePasswordAfterChange.mockImplementation((id, proof, onCommitted) => store.retirePasswordAfterChange(id, proof, onCommitted));
+    mocks.retirePasswordAfterChange.mockImplementation((id, fingerprint) => store.retirePasswordAfterChange(id, fingerprint));
     const Harness = defineComponent({ setup: () => () => h(DatabaseUserAdmin, { connection: store.getConfig(storeConfig.id)! }) });
     root = document.createElement("div");
     document.body.append(root);
@@ -704,25 +694,15 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     await nextTick();
     findButton("userAdmin.previewSql")!.click();
     await nextTick();
-    let finishDdl!: (rows: []) => void;
-    mocks.executeMulti.mockImplementationOnce(
-      () =>
-        new Promise<[]>((resolve) => {
-          finishDdl = resolve;
-        }),
-    );
+    mocks.executeMulti.mockResolvedValueOnce([]);
     findButton("userAdmin.applySql")!.click();
-    await vi.waitFor(() => expect(finishDdl).toBeDefined());
-    store.connections = [{ ...store.getConfig(storeConfig.id)!, name: "Renamed elsewhere", note: "Keep the newer note", edit_revision: "renamed-version" }];
-    await nextTick();
-    finishDdl([]);
 
     await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalledWith("userAdmin.passwordChangedReconnect", 8000));
 
-    expect(store.getConfig(storeConfig.id)).toMatchObject({ name: "Renamed elsewhere", note: "Keep the newer note", password: "", save_password: false });
+    expect(store.getConfig(storeConfig.id)).toMatchObject({ password: "", save_password: false });
     expect(root!.textContent).toContain("userAdmin.passwordChangedReconnect");
-    expect(mocks.executeQuery.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(mocks.forgetSessionCredential).not.toHaveBeenCalled();
+    expect(mocks.executeQuery).toHaveBeenCalledTimes(2);
+    expect(mocks.forgetSessionCredential).toHaveBeenCalledWith(storeConfig.id);
   });
 
   it("does not show the reconnect notice when the connection is edited during real store retirement", async () => {
@@ -736,21 +716,15 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     store.connections = [{ ...storeConfig }];
     store.connectedIds.add(storeConfig.id);
     mocks.disconnectDb.mockResolvedValue(undefined);
-    let finishStatus!: () => void;
-    mocks.saveConnections.mockImplementation(async (_rows, _ids, options: ConnectionSaveOptions) => {
-      if (options.preparePasswordRetirement) return { runtimeReceipt: "fixture-runtime" };
-      await new Promise<void>((resolve) => {
-        finishStatus = resolve;
-      });
-      return { connection: { ...storeConfig, password: "", save_password: false, edit_revision: "retired-version", password_retirement_proof: "retired-proof" }, runtimeRetired: true };
-    });
+    mocks.saveConnections.mockResolvedValue(undefined);
     mocks.forgetSessionCredential.mockResolvedValue(undefined);
     mocks.loadSchemaCache.mockResolvedValue(null);
     mocks.checkConnectionHealth.mockResolvedValue(true);
+    let finishStatus!: (value: boolean) => void;
+    mocks.sessionCredentialStatus.mockImplementationOnce(() => new Promise((resolve) => (finishStatus = resolve)));
     mocks.ensureConnected.mockResolvedValue(undefined);
     mocks.executeQuery.mockImplementation(async (_id, _db, sql: string) => (!sql.startsWith("WITH target") ? { columns: ["user", "host", "plugin"], rows: [["fixture_self", "LOGIN", ""]] } : { columns: ["grant"], rows: [] }));
-    mocks.preparePasswordRetirement.mockImplementation((target) => store.preparePasswordRetirement(target));
-    mocks.retirePasswordAfterChange.mockImplementation((id, proof, onCommitted) => store.retirePasswordAfterChange(id, proof, onCommitted));
+    mocks.retirePasswordAfterChange.mockImplementation((id, fingerprint) => store.retirePasswordAfterChange(id, fingerprint));
     const Harness = defineComponent({ setup: () => () => h(DatabaseUserAdmin, { connection: store.getConfig(storeConfig.id)! }) });
     root = document.createElement("div");
     document.body.append(root);
@@ -774,12 +748,12 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     findButton("userAdmin.applySql")!.click();
     await vi.waitFor(() => expect(finishStatus).toBeDefined());
 
-    store.connections = [{ ...store.getConfig(storeConfig.id)!, host: "edited-host", password_retirement_proof: "different-proof", edit_revision: "different-version" }];
+    store.connections = [{ ...store.getConfig(storeConfig.id)!, host: "edited-host" }];
     await nextTick();
-    finishStatus();
+    finishStatus(true);
 
     await vi.waitFor(() => expect(mocks.retirePasswordAfterChange).toHaveBeenCalled());
-    expect(store.getConfig(storeConfig.id)).toMatchObject({ host: "edited-host", password: storeConfig.password, save_password: true });
+    expect(store.getConfig(storeConfig.id)).toMatchObject({ host: "edited-host", password: "", save_password: false });
     expect(mocks.toast).not.toHaveBeenCalledWith("userAdmin.passwordChangedReconnect", 8000);
     expect(root!.textContent).not.toContain("userAdmin.passwordChangedReconnect");
   });
@@ -889,7 +863,7 @@ describe("DatabaseUserAdmin Vastbase passwords", () => {
     cancels.at(-1)!.click();
     await nextTick();
     finish([]);
-    await vi.waitFor(() => expect(mocks.retirePasswordAfterChange).toHaveBeenCalledWith(config.id, { credentialRevision: "fixture-proof", runtimeReceipt: "fixture-runtime" }, expect.any(Function)));
+    await vi.waitFor(() => expect(mocks.retirePasswordAfterChange).toHaveBeenCalledWith(config.id, expect.any(String)));
     expect(mocks.executeQuery).toHaveBeenCalledTimes(2);
   });
 

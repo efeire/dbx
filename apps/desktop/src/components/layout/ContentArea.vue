@@ -101,6 +101,7 @@ const OracleInvalidObjectsDialog = defineAsyncComponent(() => import("@/componen
 import { objectDependencyTarget, type ObjectDependencyTarget, type ObjectDetailsSection } from "@/lib/database/objectDependencyDetails";
 import DataGridFreezeFirstColumnControl from "@/components/grid/DataGridFreezeFirstColumnControl.vue";
 import DataGridStatusSqlControl from "@/components/grid/DataGridStatusSqlControl.vue";
+import DataGridZeroWidthCharsControl from "@/components/grid/DataGridZeroWidthCharsControl.vue";
 import DataGridExportOptionsControl from "@/components/grid/DataGridExportOptionsControl.vue";
 import DataGridToolbarExportActions, { type DataGridExportActionsHandle } from "@/components/grid/DataGridToolbarExportActions.vue";
 import type { DataGridSqlPreview } from "@/components/grid/dataGridSqlPreview";
@@ -223,8 +224,8 @@ import type { ExportReadControl } from "@/lib/export/snapshotCompletion";
 import type { SqlInsertMode } from "@/lib/export/sqlInsertMode";
 import { promptExportSavePath } from "@/lib/export/exportPath";
 import { queryResultExportBaseName } from "@/lib/export/saveTextFile";
-import { applyMongoGridChangesToDocument, applyMongoGridChangesToDocumentBaseline, type MongoInputValue } from "@/lib/mongo/mongoDocumentValues";
-import { captureMongoWriteLocation, mongoQueryWriteDocument, mongoQueryWriteSource, prepareMongoQueryResultWrite, registerMongoQueryWriteSource, sameMongoWriteLocation } from "@/lib/mongo/mongoQueryResultEditing";
+import { applyMongoGridChangesToDocument, applyMongoGridChangesToDocumentBaseline, serializeMongoDeleteId, serializeMongoDocumentId, type MongoInputValue } from "@/lib/mongo/mongoDocumentValues";
+import { buildMongoQueryResultOperations, formatMongoQueryResultOperationPreview } from "@/lib/mongo/mongoQueryResultEditing";
 import { buildInfluxDbV1DeleteStatements, canDeleteInfluxDbV1Row, resolveInfluxDbV1DeleteTarget } from "@/lib/influxdb/influxDbV1Delete";
 import type { DataGridSortMode } from "@/lib/dataGrid/dataGridSort";
 import { isDataGridToolbarCompact, type DataGridReloadIntent, type DataGridToolbarActionCapability } from "@/lib/dataGrid/dataGridToolbar";
@@ -235,12 +236,14 @@ import { formatQueryDuration } from "@/lib/format/duration";
 import { copyToClipboard } from "@/lib/common/clipboard";
 import DdlStorageToggle from "@/components/objects/DdlStorageToggle.vue";
 import { applyDdlTextPreferences } from "@/lib/sql/ddlPreferences";
+import { ddlTextPreferencesFrom, resolveInitialDdlDisplayMode, type DdlDisplayMode, type DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
 import { analyzeEditableQuery } from "@/lib/sql/sqlAnalysis";
 import { loadQueryResultTransferSourceDdl } from "@/components/transfer/queryResultTransferSource";
 import { sqlObjectNavigationTypeFromTableType } from "@/lib/sql/sqlNavigation";
 import type { CustomSaveHandler } from "@/composables/useDataGridEditor";
 import type { QueryMessage, QueryResult, QueryTab, RedisResultViewMode, TableInfoTab, TableStructureEditorDraft, TabOutputView, TreeNode, VectorCollectionMeta } from "@/types/database";
 import type { SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
+import type { SqlImportTableOriginContext } from "@/lib/import/verifyEditorTableImportTarget";
 import { sqlFormatDialectForDbType, type SqlFormatDialect } from "@/lib/sql/sqlFormatter";
 import { productionContextForDatabase } from "@/lib/database/productionSafety";
 import { isOracleFamilyTypeSource } from "@/lib/database/databaseObjectCapabilities";
@@ -319,7 +322,6 @@ const emit = defineEmits<ContentAreaSurfaceEmits & { toggleResultFullscreen: [bu
 const { t } = useI18n();
 const resultFullscreenLabel = computed(() => t(props.resultFullscreen ? "editor.exitFullscreenResultsPane" : "editor.fullscreenResultsPane"));
 const queryStore = useQueryStore();
-const activeTabTransferPending = computed(() => !!props.activeTab && queryStore.isTabWindowTransferPending(props.activeTab.id));
 const connectionStore = useConnectionStore();
 const productionSafetyStore = useProductionSafetyStore();
 function updateStructureDraft(draft: TableStructureEditorDraft | undefined, originTabId?: string) {
@@ -452,9 +454,8 @@ const pluginFilesystemTabRef = ref<{ refresh: () => Promise<unknown> }>();
 const activeTableMeta = computed(() => props.activeTab.tableMeta);
 const activeDataTabTableMeta = computed(() => tableMetaForDataTab(props.activeTab));
 const activeResultExecutionTarget = computed(() => queryStore.activeResultExecutionTarget(props.activeTab.id));
-const activeResultLocation = computed(() => activeResultExecutionTarget.value ?? props.activeTab);
 const activeResultConnection = computed(() => (activeResultExecutionTarget.value ? connectionStore.getConfig(activeResultExecutionTarget.value.connectionId) : props.activeConnection));
-const activeResultConnectionId = computed(() => activeResultLocation.value.connectionId);
+const activeResultConnectionId = computed(() => activeResultExecutionTarget.value?.connectionId ?? props.activeTab.connectionId);
 // Row/column locate only makes sense for SQL editor tabs: data/preview tabs have
 // no user statement to map the backend position onto. Engines without a typed
 // position (Oracle) report it in the error text, so the label falls back to the
@@ -464,13 +465,14 @@ const activeResultErrorPosition = computed(() => {
   if (props.activeTab.mode !== "query") return undefined;
   return sqlErrorDisplayPosition(activeResultErrorOffsetOptions());
 });
-const activeResultDatabase = computed(() => activeResultLocation.value.database);
-const activeResultSchema = computed(() => activeResultLocation.value.schema);
+const activeResultDatabase = computed(() => activeResultExecutionTarget.value?.database ?? props.activeTab.database);
+const activeResultSchema = computed(() => activeResultExecutionTarget.value?.schema ?? props.activeTab.schema);
 const graphViewKey = computed(() => JSON.stringify([props.activeTab.id, props.activeTab.resultViewGeneration, props.activeTab.activeResultRunId, props.activeTab.activeResultIndex, activeResultConnectionId.value, activeResultDatabase.value]));
 const activeEffectiveDatabaseType = computed(() => effectiveDatabaseTypeForConnection(activeResultConnection.value));
 const debugRoutine = computed(() => {
   const { objectSource, sql, originalSql } = props.activeTab;
-  if (!objectSource || sql !== originalSql) return undefined;
+  // A draft only carries its template's placeholder name; there is no such routine to debug yet.
+  if (!objectSource || objectSource.draft || sql !== originalSql) return undefined;
   const { schema, name, objectType } = objectSource;
   if (objectType === "PROCEDURE" || objectType === "FUNCTION") return { schema, name, objectType };
   return undefined;
@@ -944,7 +946,7 @@ async function loadQueryResultSourceDdl(): Promise<string | undefined> {
     connectionId: activeResultConnectionId.value,
     database: activeResultDatabase.value,
     schema: activeResultSchema.value,
-    catalog: activeResultLocation.value.catalog,
+    catalog: props.activeTab.catalog,
     clientSessionId: props.activeTab.resultClientSessionId ?? props.activeTab.id,
     txnSessionId: props.activeTab.autoCommit === false ? props.activeTab.txnSessionId : undefined,
   });
@@ -1205,53 +1207,31 @@ type MongoQueryGridChanges = {
 const mongoQueryResultSaveHandler = computed<CustomSaveHandler | undefined>(() => {
   const tab = props.activeTab;
   const target = tab.mongoEditTarget;
-  const result = tab.result;
-  const connectionId = activeResultConnectionId.value;
-  const database = activeResultDatabase.value;
-  if (tab.mode !== "query" || activeEffectiveDatabaseType.value !== "mongodb" || !target || !connectionId || !database || !result) return undefined;
-  const collection = target.collection;
-  const idColumn = target.idColumn;
-  const location = captureMongoWriteLocation(connectionStore, connectionId, database, collection);
-  if (!location) return undefined;
-  const canonicalDocuments = result.mongo_copy_documents;
-  if (!result.columns.includes(idColumn) || canonicalDocuments?.length !== result.rows.length || canonicalDocuments.some((document) => !mongoQueryWriteDocument(document, location))) return undefined;
+  if (tab.mode !== "query" || activeEffectiveDatabaseType.value !== "mongodb" || !target || !activeResultConnectionId.value || !activeResultDatabase.value || !tab.result) return undefined;
+  if (!tab.result.columns.includes(target.idColumn)) return undefined;
 
-  const prepare: NonNullable<CustomSaveHandler["prepare"]> = (changes: MongoQueryGridChanges) => {
+  const editTarget = { idColumn: target.idColumn, documentAt: (rowIdx: number) => tab.result?.mongo_documents?.[rowIdx] };
+  function deleteIdForRow(id: unknown, rowIndex: number) {
+    const canonicalDocument = tab.result?.mongo_copy_documents?.[rowIndex] as Record<string, unknown> | undefined;
+    return serializeMongoDeleteId(id, canonicalDocument?._id);
+  }
+
+  const save: CustomSaveHandler["save"] = async (changes: MongoQueryGridChanges) => {
     if (changes.newRows.length > 0) {
       throw new Error("MongoDB query result editing does not support inserting rows.");
     }
-    if (!changes.columns.includes(idColumn)) throw new Error("No _id column");
-    const sourceRows = result.rows;
-    const sourceGeneration = tab.resultViewGeneration;
-    const stillCurrent = () =>
-      props.activeTab === tab &&
-      tab.result === result &&
-      tab.resultViewGeneration === sourceGeneration &&
-      result.rows === sourceRows &&
-      result.mongo_copy_documents === canonicalDocuments &&
-      tab.mongoEditTarget?.collection === collection &&
-      tab.mongoEditTarget?.idColumn === idColumn &&
-      activeResultConnectionId.value === connectionId &&
-      activeResultDatabase.value === database &&
-      sameMongoWriteLocation(location, captureMongoWriteLocation(connectionStore, connectionId, database, collection));
-    return prepareMongoQueryResultWrite(
-      changes,
-      {
-        idColumn,
-        collection,
-        stillCurrent,
-        documentAt: (rowIndex) => mongoQueryWriteDocument(canonicalDocuments[rowIndex], location),
-        writeTokenAt: (rowIndex) => mongoQueryWriteSource(canonicalDocuments[rowIndex], location)?.token,
-      },
-      {
-        delete: (id, token) => api.mongoDeleteDocument(connectionId, database, collection, id, undefined, token),
-        update: (id, update, token) => api.mongoUpdateDocument(connectionId, database, collection, id, update, undefined, token),
-      },
-    );
+    if (!changes.columns.includes(target.idColumn)) throw new Error("No _id column");
+    for (const operation of buildMongoQueryResultOperations(changes, editTarget)) {
+      if (operation.kind === "delete") {
+        await api.mongoDeleteDocument(activeResultConnectionId.value, activeResultDatabase.value, target.collection, deleteIdForRow(operation.id, operation.rowIndex));
+      } else {
+        await api.mongoUpdateDocument(activeResultConnectionId.value, activeResultDatabase.value, target.collection, serializeMongoDocumentId(operation.id), JSON.stringify(operation.update));
+      }
+    }
   };
 
-  const save: CustomSaveHandler["save"] = async (changes) => prepare(changes).save();
-  const preview: CustomSaveHandler["preview"] = async (changes) => prepare(changes).statements;
+  const preview: CustomSaveHandler["preview"] = async (changes: MongoQueryGridChanges) =>
+    buildMongoQueryResultOperations(changes, editTarget).map((operation) => formatMongoQueryResultOperationPreview(target.collection, operation, operation.kind === "delete" ? deleteIdForRow(operation.id, operation.rowIndex) : undefined));
 
   const applySavedChanges: NonNullable<CustomSaveHandler["applySavedChanges"]> = ({ dirtyRows, columns }) => {
     const documents = tab.result?.mongo_documents;
@@ -1269,26 +1249,16 @@ const mongoQueryResultSaveHandler = computed<CustomSaveHandler | undefined>(() =
     const copyDocuments = tab.result!.mongo_copy_documents;
     if (copyDocuments) {
       if (tab.resultLocalSortOriginalMongoCopyDocuments) {
-        const baseline = tab.resultLocalSortOriginalMongoCopyDocuments;
-        const updatedBaseline = applyMongoGridChangesToDocumentBaseline(baseline, copyDocuments, dirtyRows, columns);
-        updatedBaseline.forEach((document, index) => {
-          const source = mongoQueryWriteSource(baseline[index], location);
-          if (document !== baseline[index] && source) registerMongoQueryWriteSource(document, source);
-        });
-        tab.resultLocalSortOriginalMongoCopyDocuments = updatedBaseline;
+        tab.resultLocalSortOriginalMongoCopyDocuments = applyMongoGridChangesToDocumentBaseline(tab.resultLocalSortOriginalMongoCopyDocuments, copyDocuments, dirtyRows, columns);
       }
       tab.result!.mongo_copy_documents = copyDocuments.map((document, rowIdx) => {
         const changes = dirtyRows.get(rowIdx);
-        if (!changes) return document;
-        const updated = applyMongoGridChangesToDocument(document, changes, columns);
-        const source = mongoQueryWriteSource(document, location);
-        if (source) registerMongoQueryWriteSource(updated, source);
-        return updated;
+        return changes ? applyMongoGridChangesToDocument(document, changes, columns) : document;
       });
     }
   };
 
-  return { save, prepare, preview, applySavedChanges, canInsert: false, canDelete: true, supportsInsert: false, readonlyColumns: [idColumn], targetLabel: collection };
+  return { save, preview, applySavedChanges, canInsert: false, canDelete: true, supportsInsert: false, readonlyColumns: [target.idColumn], targetLabel: target.collection };
 });
 const influxDbV1DeleteSaveHandler = computed<CustomSaveHandler | undefined>(() => {
   const tab = props.activeTab;
@@ -1869,8 +1839,41 @@ async function loadActiveDdlViewer(force: boolean) {
   }
 }
 
+// #16698: a DDL tab keeps its own switches, so two DDL tabs -- or a tab and the
+// dialog that opened it -- no longer drag each other along. The editor settings
+// only supply the initial value.
+const ddlViewerPreferences = computed<DdlTextPreferences>(() => props.activeTab.ddlViewer?.preferences ?? ddlTextPreferencesFrom(settingsStore.editorSettings));
+// #16751: each DDL tab owns its raw/formatted display mode locally, seeded from the
+// editor default when opened; toggling never writes back to settingsStore.
+const ddlViewerDisplayMode = computed<DdlDisplayMode>(() => props.activeTab.ddlViewer?.displayMode ?? resolveInitialDdlDisplayMode(settingsStore.editorSettings.ddlDisplayMode, activeEffectiveDatabaseType.value));
+const ddlViewerFormatting = computed(() => queryStore.isDdlViewerFormatting(props.activeTab.id));
+const ddlViewerControlsDisabled = computed(() => ddlRefreshInProgress.value || ddlViewerFormatting.value || !!props.activeTab.ddlLoad);
+function effectiveSeparateDdlIndexes(preferences: DdlTextPreferences | undefined): boolean {
+  return preferences?.separateDdlIndexes ?? settingsStore.editorSettings.separateDdlIndexes;
+}
+function setDdlViewerPreferences(preferences: DdlTextPreferences) {
+  const viewer = props.activeTab.ddlViewer;
+  if (!viewer) return;
+  viewer.preferences = preferences;
+}
+async function setDdlViewerDisplayMode(mode: DdlDisplayMode) {
+  const tab = props.activeTab;
+  const viewer = tab.ddlViewer;
+  if (!viewer || ddlViewerControlsDisabled.value) return;
+  if (mode === ddlViewerDisplayMode.value && (mode === "original" ? viewer.originalSource !== undefined : viewer.formattedSource !== undefined)) return;
+  if (viewer.originalSource === undefined && (mode === "original" || viewer.formattedSource === undefined)) {
+    const previousMode = viewer.displayMode;
+    viewer.displayMode = mode;
+    await loadActiveDdlViewer(false);
+    if (viewer.originalSource === undefined) viewer.displayMode = previousMode;
+    return;
+  }
+  const result = await queryStore.setDdlViewerDisplayMode(tab.id, mode);
+  if (!result.ok && result.error) toast(result.error, 3000);
+}
+
 watch(
-  [() => props.activeTab.id, () => settingsStore.editorSettings.includeDdlStorage, () => settingsStore.editorSettings.compactDdlSql, () => settingsStore.editorSettings.separateDdlIndexes],
+  [() => props.activeTab.id, () => props.activeTab.ddlViewer?.preferences, () => settingsStore.editorSettings.includeDdlStorage, () => settingsStore.editorSettings.compactDdlSql, () => settingsStore.editorSettings.separateDdlIndexes],
   (current, previous) => {
     if (previous && current[0] !== previous[0]) {
       ddlRefreshGeneration++;
@@ -1880,15 +1883,22 @@ watch(
     const viewer = tab.ddlViewer;
     const databaseType = effectiveDatabaseTypeForConnection(connectionStore.getConfig(tab.connectionId) ?? props.activeConnection);
     if (!viewer || (databaseType !== "oracle" && databaseType !== "oceanbase-oracle")) return;
-    const indexChanged = previous && current[0] === previous[0] && current[3] !== previous[3];
+    // #16698: once a tab owns its switches, changing the editor defaults no longer
+    // re-renders it; a tab restored from an older session (no copy yet) still
+    // follows the settings, exactly as before.
+    const preferencesMoved = !!previous && current[1] !== previous[1];
+    // A tab that still has to fetch its DDL keeps going even when it already owns a copy.
+    if (viewer.preferences && !preferencesMoved && viewer.displaySource !== undefined) return;
+    const preferences = ddlViewerPreferences.value;
+    const indexChanged = !!previous && current[0] === previous[0] && effectiveSeparateDdlIndexes(current[1]) !== effectiveSeparateDdlIndexes(previous[1]);
     if (tab.ddlLoad && !tab.ddlLoad.error && !indexChanged) return;
-    if (viewer.displaySource !== undefined && viewer.separateIndexes === settingsStore.editorSettings.separateDdlIndexes && !tab.ddlLoad?.error) {
+    if (viewer.displaySource !== undefined && viewer.separateIndexes === preferences.separateDdlIndexes && !tab.ddlLoad?.error) {
       if (indexChanged) {
         tab.ddlLoad = undefined;
         ddlRefreshGeneration++;
         ddlRefreshInProgress.value = false;
       }
-      const displayed = applyDdlTextPreferences(viewer.displaySource, databaseType, settingsStore.editorSettings);
+      const displayed = applyDdlTextPreferences(viewer.displaySource, databaseType, preferences);
       queryStore.updateSql(tab.id, displayed);
       tab.originalSql = displayed;
       return;
@@ -1921,6 +1931,10 @@ function onHandleViewTableDdl(target: SqlObjectNavigationTarget) {
 
 function onHandleEditTableStructure(target: SqlObjectNavigationTarget) {
   emit("editTableStructure", props.activeTab.id, target);
+}
+
+function onHandleImportTableData(target: SqlObjectNavigationTarget, origin?: SqlImportTableOriginContext) {
+  emit("importTableData", origin?.tabId ?? props.activeTab.id, target, origin);
 }
 
 function onHandleOpenObjectSource(target: SqlObjectNavigationTarget, initialEditing: boolean) {
@@ -1975,10 +1989,6 @@ function refreshQueryEditorCompletionCache(): boolean {
 }
 
 function reloadUnavailableDataTab() {
-  if (props.activeTab.resultEvicted) {
-    void queryStore.reloadEvictedTab(props.activeTab.id, { reexecuteOnMissing: true });
-    return;
-  }
   const { whereInput, orderBy } = restoredDataTabReloadFilters(props.activeTab);
   emit("reload", props.activeTab.id, undefined, undefined, whereInput, orderBy);
 }
@@ -1987,7 +1997,7 @@ watch(
   () => props.activeTab.id,
   () => {
     if (!settingsStore.editorSettings.autoReloadRestoredDataTabsOnOpen) return;
-    if (!props.activeTab.resultEvicted && canReloadUnavailableDataTab(props.activeTab)) reloadUnavailableDataTab();
+    if (canReloadUnavailableDataTab(props.activeTab)) reloadUnavailableDataTab();
   },
   { immediate: true },
 );
@@ -2188,15 +2198,9 @@ async function closeCurrentQueryResult() {
   emit("update:activeOutputView", props.activeTab.id, "result");
 }
 
-let resultRunSelectionRequest = 0;
 async function selectResultRun(runId: string) {
-  const tabId = props.activeTab.id;
-  const request = ++resultRunSelectionRequest;
-  const isCurrent = () => props.activeTab.id === tabId && resultRunSelectionRequest === request;
   if (runId !== props.activeTab.activeResultRunId) dispatchBeforeResultTabSwitch();
-  const selected = await queryStore.setActiveResultRun(tabId, runId, { allowMissing: true, isCurrent });
-  if (!isCurrent()) return false;
-  if (!selected) {
+  if (!(await queryStore.setActiveResultRun(props.activeTab.id, runId))) {
     toast(t("tabs.missingResultRun"), 4000);
     return false;
   }
@@ -2324,7 +2328,7 @@ function requestQueryEditorExecute() {
 }
 
 function requestQueryEditorExecuteAll() {
-  return queryEditorRef.value?.requestExecuteScript();
+  return queryEditorRef.value?.requestExecuteAll();
 }
 
 function captureQueryEditorExecutionSnapshot() {
@@ -2564,8 +2568,38 @@ defineExpose({
         <Pane v-if="!resultOnly" class="min-h-0" :size="editorPaneSize" :min-size="resultsPaneOpen ? 15 : 100">
           <div class="h-full flex flex-col relative">
             <div v-if="activeTab.ddlViewer" class="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1">
-              <DdlStorageToggle :database-type="activeEffectiveDatabaseType" class="mr-auto" />
-              <Button variant="outline" size="sm" :disabled="ddlRefreshInProgress" @click="refreshDdlViewer">
+              <div class="mr-auto flex flex-wrap items-center gap-x-4 gap-y-1">
+                <div class="flex items-center gap-1.5" role="group" :aria-label="t('contextMenu.ddlDisplayMode')">
+                  <span class="text-xs text-muted-foreground">{{ t("contextMenu.ddlDisplayMode") }}</span>
+                  <div class="flex items-center gap-1">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      :class="ddlViewerDisplayMode === 'formatted' ? 'border-primary bg-accent' : ''"
+                      :aria-pressed="ddlViewerDisplayMode === 'formatted'"
+                      :disabled="ddlViewerControlsDisabled"
+                      data-ddl-display-mode="formatted"
+                      @click="setDdlViewerDisplayMode('formatted')"
+                    >
+                      <Loader2 v-if="ddlViewerFormatting" class="h-3.5 w-3.5 animate-spin" />
+                      {{ t("contextMenu.ddlDisplayFormatted") }}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      :class="ddlViewerDisplayMode === 'original' ? 'border-primary bg-accent' : ''"
+                      :aria-pressed="ddlViewerDisplayMode === 'original'"
+                      :disabled="ddlViewerControlsDisabled"
+                      data-ddl-display-mode="original"
+                      @click="setDdlViewerDisplayMode('original')"
+                    >
+                      {{ t("contextMenu.ddlDisplayOriginal") }}
+                    </Button>
+                  </div>
+                </div>
+                <DdlStorageToggle :database-type="activeEffectiveDatabaseType" :preferences="ddlViewerPreferences" @update:preferences="setDdlViewerPreferences" />
+              </div>
+              <Button variant="outline" size="sm" :disabled="ddlRefreshInProgress || ddlViewerFormatting" @click="refreshDdlViewer">
                 <RefreshCcw class="h-4 w-4" :class="ddlRefreshInProgress ? 'animate-spin' : ''" />
                 {{ t("structureEditor.refresh") }}
               </Button>
@@ -2689,7 +2723,7 @@ defineExpose({
                   :bookmark-document="activeTab.editorBookmarksDocument"
                   :reveal-request="activeTab.editorRevealRequest"
                   :force-word-wrap="activeTab.forceWordWrap"
-                  :read-only="activeTabTransferPending || !!activeTab.ddlViewer || (managedTypeSource && (!activeTab.typeSourceEditing || unfinishedTypeChange || verifiedTypeDeletion))"
+                  :read-only="!!activeTab.ddlViewer || (managedTypeSource && (!activeTab.typeSourceEditing || unfinishedTypeChange || verifiedTypeDeletion))"
                   :hide-execution-controls="!!activeTab.ddlViewer || managedTypeSource"
                   enable-explain-shortcut
                   :can-explain="!activeTab.isExecuting && !activeTab.isExplaining && hasExecutableSql"
@@ -2714,6 +2748,7 @@ defineExpose({
                   @click-table="onHandleClickTable"
                   @view-table-data="onHandleViewTableData"
                   @edit-table-structure="onHandleEditTableStructure"
+                  @import-table-data="onHandleImportTableData"
                   @view-table-ddl="onHandleViewTableDdl"
                   @open-object-source="onHandleOpenObjectSource"
                   @click-column="onHandleClickColumn"
@@ -3196,6 +3231,7 @@ defineExpose({
                     <DataGridEmptyColumnsControl :count="dataGridRef?.allEmptyColumnCount" :column-count="dataGridRef?.displayableColumnCount" />
                     <DataGridFreezeFirstColumnControl />
                     <DataGridStatusSqlControl />
+                    <DataGridZeroWidthCharsControl />
                     <DataGridExportOptionsControl query-result />
                     <DataGridCopyFormatControl
                       :current-label="dataGridRef?.defaultCopyPreferenceLabel ?? '-'"
@@ -3430,7 +3466,7 @@ defineExpose({
                 :page-sql="activeTab.resultPageSql"
                 :loading="activeResultIsLoading"
                 :busy-started-at="activeTab.isExecuting ? activeTab.queryExecutionStartedAt : undefined"
-                :editable="!activeTabTransferPending && !hasNeo4jNodes && (activeEffectiveDatabaseType === 'mongodb' ? !!mongoQueryResultSaveHandler : !!activeTab.queryAnalysis)"
+                :editable="!hasNeo4jNodes && (!!activeTab.queryAnalysis || !!mongoQueryResultSaveHandler)"
                 :source-columns="hasNeo4jNodes ? undefined : activeTab.querySourceColumns"
                 :joined-write-targets="hasNeo4jNodes ? undefined : activeTab.queryWriteTargets"
                 :query-multi-source="(activeTab.queryWriteTargets?.length ?? 0) > 1"
@@ -3440,10 +3476,10 @@ defineExpose({
                 :result-column-type-labels="hasNeo4jNodes ? undefined : activeTab.resultColumnTypeLabels"
                 :query-display-source-columns="hasNeo4jNodes ? undefined : activeTab.queryDisplaySourceColumns"
                 :custom-save-handler="mongoQueryResultSaveHandler"
-                :mongo-update-target="mongoQueryResultSaveHandler ? activeTab.mongoEditTarget : undefined"
+                :mongo-update-target="mongoQueryResultSaveHandler && activeTab.result.mongo_copy_documents?.length === activeTab.result.rows.length ? activeTab.mongoEditTarget : undefined"
                 :query-editability-reason="activeTab.queryEditabilityReason"
                 :manual-transaction-session-id="activeTab.txnSessionId"
-                :ensure-manual-transaction-session="activeTab.autoCommit === false ? () => queryStore.ensureActiveResultManualTransactionSession(activeTab.id) : undefined"
+                :ensure-manual-transaction-session="activeTab.autoCommit === false ? () => queryStore.ensureManualTransactionSession(activeTab.id, activeResultDatabase, activeResultSchema) : undefined"
                 :on-manual-transaction-mutation="() => queryStore.markManualTransactionDirty(activeTab.id)"
                 :allow-insert-rows="activeTab.queryAnalysis?.allowInsert ?? activeTab.queryAnalysis?.allowInsertDelete !== false"
                 :allow-delete-rows="activeTab.queryAnalysis?.allowDelete ?? activeTab.queryAnalysis?.allowInsertDelete !== false"
@@ -3463,6 +3499,7 @@ defineExpose({
                 :page-limit="activeTab.resultPageLimit"
                 :executed-page-offset="activeTab.resultExecutedPageOffset"
                 :executed-page-limit="activeTab.resultExecutedPageLimit"
+                :query-result-max-rows-override="activeTab.resultQueryResultMaxRowsOverride"
                 :count-sql="activeTab.resultCountSql"
                 :count-total-rows="activeTab.resultCountSql ? () => queryStore.countTabResultRows(activeTab.id) : undefined"
                 :total-row-count="activeTab.resultTotalRowCount"
@@ -3498,7 +3535,7 @@ defineExpose({
                 @update:order-by-input="(v: string) => (activeTab.orderByInput = v)"
                 @local-column-filters-change="(filters: Record<string, string[]>) => queryStore.updateDataGridLocalColumnFilters(activeTab.id, filters)"
                 @reload="(sql?: string, searchText?: string, whereInput?: string, orderBy?: string, limit?: number, offset?: number, intent?: DataGridReloadIntent) => emit('reload', activeTab.id, sql, searchText, whereInput, orderBy, limit, offset, intent)"
-                @paginate="(offset: number, limit: number, whereInput?: string, orderBy?: string, appendResult?: boolean) => emit('paginate', activeTab.id, offset, limit, whereInput, orderBy, appendResult)"
+                @paginate="(offset: number, limit: number, whereInput?: string, orderBy?: string, appendResult?: boolean, queryResultMaxRowsOverride?: number) => emit('paginate', activeTab.id, offset, limit, whereInput, orderBy, appendResult, queryResultMaxRowsOverride)"
                 @sort="sortQueryGrid"
                 @change-query-timeout="(connectionId: string) => emit('openConnectionSettings', connectionId, 'advanced')"
               >
@@ -3586,13 +3623,8 @@ defineExpose({
                 @cancel="emit('cancel', activeTab.id)"
               />
               <div v-else-if="activeTab.resultEvicted && activeTab.resultCacheState === 'missing'" class="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-                <div>{{ t(activeTab.resultSqlUnavailable ? "grid.originalQueryUnavailable" : "grid.cachedResultUnavailable") }}</div>
-                <Button
-                  v-if="!activeTab.resultSqlUnavailable && (activeTab.activeResultRunId || activeTab.resultSqlRecovery || (activeTab.resultExecutedSql ?? activeTab.lastExecutedSql ?? activeTab.sql)?.trim())"
-                  variant="secondary"
-                  size="sm"
-                  @click="queryStore.reloadEvictedTab(activeTab.id, { reexecuteOnMissing: true })"
-                >
+                <div>{{ t("grid.cachedResultUnavailable") }}</div>
+                <Button v-if="(activeTab.lastExecutedSql ?? activeTab.sql)?.trim()" variant="secondary" size="sm" @click="queryStore.reloadEvictedTab(activeTab.id, { reexecuteOnMissing: true })">
                   {{ t("grid.reexecuteQuery") }}
                 </Button>
               </div>
@@ -3970,6 +4002,7 @@ defineExpose({
               <DataGridEmptyColumnsControl :count="dataGridRef?.allEmptyColumnCount" :column-count="dataGridRef?.displayableColumnCount" />
               <DataGridFreezeFirstColumnControl />
               <DataGridStatusSqlControl />
+              <DataGridZeroWidthCharsControl />
               <DataGridExportOptionsControl />
               <DataGridCopyFormatControl
                 :current-label="dataGridRef?.defaultCopyPreferenceLabel ?? '-'"
@@ -3999,7 +4032,7 @@ defineExpose({
           :page-sql="activeTab.resultPageSql || activeTab.sql"
           :loading="activeTab.isExecuting"
           :busy-started-at="activeTab.isExecuting ? activeTab.queryExecutionStartedAt : undefined"
-          :editable="!activeTabTransferPending && !activeTab.tableMetaPending && (isTableDataEditable(activeEffectiveDatabaseType, activeDataTabTableMeta?.primaryKeys ?? [], activeDataTabTableMeta?.tableType) || !!influxDbV1DeleteSaveHandler)"
+          :editable="!activeTab.tableMetaPending && (isTableDataEditable(activeEffectiveDatabaseType, activeDataTabTableMeta?.primaryKeys ?? [], activeDataTabTableMeta?.tableType) || !!influxDbV1DeleteSaveHandler)"
           :custom-save-handler="influxDbV1DeleteSaveHandler"
           :tab-id="activeTab.id"
           context="table-data"
@@ -4301,6 +4334,12 @@ defineExpose({
           "
           :selected-object-filter="activeTab.objectBrowser?.filter"
           :initial-search-query="activeTab.objectBrowser?.searchQuery"
+          :initial-ddl-preferences="activeTab.objectBrowser?.ddlPreferences"
+          @ddl-preferences-change="
+            (preferences) => {
+              if (activeTab.objectBrowser) activeTab.objectBrowser.ddlPreferences = preferences;
+            }
+          "
           :viewport="activeTab.objectBrowser?.viewport"
           :property-request="activeTab.objectPropertiesRequest"
           @property-request-consumed="

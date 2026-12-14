@@ -6,6 +6,7 @@ pub use dbx_sql::value_literals::{
 };
 
 use dbx_sql::postgres_index_key::decorate_postgres_index_key;
+use dbx_sql::value_literals::{is_postgres_bytea_hex_payload, strip_postgres_bytea_hex_prefix};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,10 @@ use futures::{SinkExt, StreamExt};
 #[cfg(test)]
 #[path = "transfer/rebuild_tests.rs"]
 mod rebuild_tests;
+
+#[cfg(test)]
+#[path = "transfer/foreign_key_checks_tests.rs"]
+mod foreign_key_checks_tests;
 
 #[cfg(test)]
 #[path = "transfer/iris_tests.rs"]
@@ -38,13 +43,12 @@ mod structure_plan;
 pub(crate) mod xugu_objects;
 
 pub use overwrite_clear::clear_foreign_key_linked_overwrite_targets;
-pub(super) use overwrite_clear::clear_overwrite_targets_with_prepared_xugu_tables;
 
 use crate::connection::{config_for_pool_key, AppState, PoolKind};
 use crate::db;
 use crate::db::agent_driver::AgentTableReadStartParams;
 use crate::db::mongo_driver::MongoDocumentResult;
-use crate::models::connection::{ConnectionConfig, DatabaseType};
+use crate::models::connection::{ConnectionConfig, DatabaseType, HttpTunnelProtocol, TransportLayerConfig};
 use crate::object_source_sql::{
     build_executable_object_source_statements, build_mysql_routine_replacement_statements, EditableObjectSourceSqlInput,
 };
@@ -69,14 +73,46 @@ pub const MAX_TRANSFER_OPERATION_TIMEOUT_SECS: u64 = 3600;
 
 tokio::task_local! {
     static TRANSFER_OPERATION_TIMEOUT_SECS: Option<u64>;
-    static MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS: Option<String>;
+    static TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS: Option<String>;
 }
+
+const MYSQL_FOREIGN_KEY_CHECKS_TRANSFER_PROFILES: &[&str] =
+    &["mysql", "mariadb", "tidb", "oceanbase", "tdsql", "polardb", "greatsql", "custom_mysql"];
 
 pub async fn with_transfer_target_foreign_key_checks_disabled<T>(
     target_pool_key: Option<String>,
     future: impl std::future::Future<Output = T>,
 ) -> T {
-    MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS.scope(target_pool_key, future).await
+    TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS.scope(target_pool_key, future).await
+}
+
+pub(super) fn target_foreign_key_checks_disabled_for_pool(pool_key: &str) -> bool {
+    TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS
+        .try_with(|target_key| target_key.as_deref() == Some(pool_key))
+        .unwrap_or(false)
+}
+
+/// Returns whether a transfer target supports temporarily disabling session-scoped
+/// foreign key checks with guaranteed restoration on the pinned connection.
+pub fn supports_transfer_target_foreign_key_checks(config: &ConnectionConfig) -> bool {
+    match config.db_type {
+        DatabaseType::Mysql => {
+            let profile_supported = config.driver_profile.as_deref().is_none_or(|profile| {
+                let normalized = profile.trim().to_ascii_lowercase();
+                normalized.is_empty() || MYSQL_FOREIGN_KEY_CHECKS_TRANSFER_PROFILES.contains(&normalized.as_str())
+            });
+            let stateless_http_tunnel = config.effective_transport_layers().iter().any(|layer| {
+                matches!(
+                    layer,
+                    TransportLayerConfig::HttpTunnel(tunnel)
+                        if matches!(tunnel.protocol, HttpTunnelProtocol::NavicatMysql | HttpTunnelProtocol::SqlyogMysql)
+                )
+            });
+            profile_supported && !stateless_http_tunnel
+        }
+        DatabaseType::Sqlite => !config.has_effective_transport_layers(),
+        _ => false,
+    }
 }
 
 pub async fn validate_transfer_target_foreign_key_checks(
@@ -91,15 +127,12 @@ pub async fn validate_transfer_target_foreign_key_checks(
     if request.content == TransferContent::StructureOnly
         || request.tables.is_empty()
         || request.drop_target_before_create
-        || !configs.get(&request.target_connection_id).is_some_and(|config| {
-            config.db_type == DatabaseType::Mysql
-                && config
-                    .driver_profile
-                    .as_deref()
-                    .is_none_or(|profile| profile.trim().is_empty() || profile.trim().eq_ignore_ascii_case("mysql"))
-        })
+        || !configs.get(&request.target_connection_id).is_some_and(supports_transfer_target_foreign_key_checks)
     {
-        return Err("Skipping foreign key checks requires a native MySQL target and a transfer with data without rebuilding tables".into());
+        return Err(
+            "Skipping foreign key checks requires a supported MySQL-compatible or local SQLite target and a transfer with data without rebuilding tables"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1244,9 +1277,9 @@ pub fn validate_transfer_database_pair(
     source_db_type: &DatabaseType,
     target_db_type: &DatabaseType,
 ) -> Result<(), String> {
-    let xugu_to_xugu = matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu));
     if request.has_package_selection()
-        && !(xugu_to_xugu && request.oracle_packages.is_none())
+        && !(matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu))
+            && request.oracle_packages.is_none())
         && ![source_db_type, target_db_type]
             .into_iter()
             .all(|product| matches!(product, DatabaseType::Oracle | DatabaseType::OceanbaseOracle))
@@ -1288,7 +1321,10 @@ pub fn validate_transfer_database_pair(
     }
     let mysql_to_xugu = mysql_xugu::is_pair(source_db_type, target_db_type);
     let oracle_to_xugu = oracle_xugu::is_pair(source_db_type, target_db_type);
-    if !xugu_to_xugu && !mysql_to_xugu && !oracle_to_xugu {
+    if !matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu))
+        && !mysql_to_xugu
+        && !oracle_to_xugu
+    {
         return Err("虚谷数据传输当前仅支持虚谷到虚谷，以及 MySQL / Oracle 到虚谷的表传输".to_string());
     }
     if (mysql_to_xugu || oracle_to_xugu)
@@ -1313,10 +1349,9 @@ pub fn validate_transfer_database_pair(
     }
     if request.create_table
         && !matches!(request.content, TransferContent::DataOnly)
-        && (request.target_table_name_case != TransferTableNameCase::Preserve
-            || (xugu_to_xugu && request.tables.iter().any(|table| request.target_table_name(table) != *table)))
+        && request.target_table_name_case != TransferTableNameCase::Preserve
     {
-        return Err("虚谷结构传输当前要求保留源表名和大小写，以保留完整表结构及外键引用".to_string());
+        return Err("虚谷结构传输当前要求保留源表名大小写，以避免外键引用错位".to_string());
     }
     Ok(())
 }
@@ -1325,234 +1360,6 @@ pub fn validate_transfer_database_pair(
 struct ResolvedTransferTargetTable {
     name: String,
     preexisting: bool,
-}
-
-#[derive(Clone)]
-pub(super) struct PreparedXuguTable {
-    target: ResolvedTransferTargetTable,
-    ddl: Option<ddl_plan::PreparedTableDdl>,
-}
-
-pub(super) async fn prepare_xugu_tables(
-    state: &Arc<AppState>,
-    request: &TransferRequest,
-    tables: &[String],
-    source_pool_key: &str,
-    target_pool_key: &str,
-) -> Result<(Vec<String>, HashMap<String, PreparedXuguTable>), String> {
-    let mut prepared = HashMap::new();
-    let mut table_order = Vec::new();
-    let mut foreign_key_targets = Vec::new();
-    for table in tables {
-        if is_cancelled(&request.transfer_id).await {
-            return Err("Cancelled".into());
-        }
-        if prepared.contains_key(table) {
-            continue;
-        }
-        let target = resolve_xugu_transfer_target_table(state, request, table, target_pool_key).await;
-        if is_cancelled(&request.transfer_id).await {
-            return Err("Cancelled".into());
-        }
-        let target = target?;
-        let ddl = if target.preexisting {
-            None
-        } else {
-            let ddl = ddl_plan::prepare_xugu_table_ddl(state, request, source_pool_key, table, &target.name).await;
-            if is_cancelled(&request.transfer_id).await {
-                return Err("Cancelled".into());
-            }
-            let (ddl, targets) = ddl?;
-            foreign_key_targets.extend(targets.into_iter().map(|target| (table.clone(), target)));
-            Some(ddl)
-        };
-        prepared.insert(table.clone(), PreparedXuguTable { target, ddl });
-        table_order.push(table.clone());
-    }
-    let selected_targets: HashMap<&str, (&String, bool)> =
-        prepared.iter().map(|(table, plan)| (plan.target.name.as_str(), (table, plan.target.preexisting))).collect();
-    let mut edges = Vec::new();
-    let mut existing_parent_keys = HashMap::new();
-    for (child, target) in &foreign_key_targets {
-        let table = target.table.as_str();
-        let source_local_parent = target.schema == request.source_schema;
-        let schema = if source_local_parent { &request.target_schema } else { &target.schema };
-        // A newly planned table can stand in for its source counterpart only.
-        // An external reference can still name an existing selected target.
-        let selected_parent = if schema == &request.target_schema {
-            selected_targets.get(table).filter(|(_, already_exists)| source_local_parent || *already_exists)
-        } else {
-            None
-        };
-        if let Some((parent, false)) = selected_parent {
-            if child != *parent {
-                edges.push((child.clone(), (*parent).clone()));
-            }
-            continue;
-        }
-        let parent_key = (schema.as_str(), table);
-        if let std::collections::hash_map::Entry::Vacant(entry) = existing_parent_keys.entry(parent_key) {
-            if selected_parent.is_none() {
-                let exists =
-                    xugu_target_table_exists(state, target_pool_key, &request.target_database, schema, table).await;
-                if is_cancelled(&request.transfer_id).await {
-                    return Err("Cancelled".into());
-                }
-                if !exists? {
-                    return Err(format!("Xugu table '{child}' references missing target table '{schema}.{table}'"));
-                }
-            }
-            let keys = xugu_target_key_definitions(state, target_pool_key, schema, table).await;
-            if is_cancelled(&request.transfer_id).await {
-                return Err("Cancelled".into());
-            }
-            entry.insert(keys?);
-        }
-        let referenced_columns: Vec<_> =
-            target.columns.iter().map(|column| quote_identifier(column, &DatabaseType::Xugu)).collect();
-        if !existing_parent_keys[&parent_key]
-            .iter()
-            .any(|definition| xugu_key_matches_columns(definition, &referenced_columns))
-        {
-            return Err(format!(
-                "Xugu table '{child}' references target table '{schema}.{table}' without a matching primary or unique key ({})",
-                referenced_columns.join(", ")
-            ));
-        }
-        if should_copy_data(&request.content) {
-            if let Some((parent, true)) = selected_parent {
-                edges.push((child.clone(), (*parent).clone()));
-            }
-        }
-    }
-    let sorted = sort_table_names_by_dependencies(&table_order, &edges, true);
-    let positions: HashMap<_, _> = sorted.iter().enumerate().map(|(index, table)| (table.as_str(), index)).collect();
-    if let Some((child, parent)) =
-        edges.iter().find(|(child, parent)| positions[parent.as_str()] >= positions[child.as_str()])
-    {
-        return Err(format!("Cannot create Xugu tables with cyclic foreign keys ('{child}' references '{parent}')"));
-    }
-    Ok((sorted, prepared))
-}
-
-async fn resolve_xugu_transfer_target_table(
-    state: &AppState,
-    request: &TransferRequest,
-    source_table: &str,
-    target_pool_key: &str,
-) -> Result<ResolvedTransferTargetTable, String> {
-    let (connection, database, _, _) = transfer_pool_context(state, target_pool_key).await;
-    if connection.as_deref() != Some(request.target_connection_id.as_str())
-        || (!request.target_database.is_empty() && database.as_deref() != Some(request.target_database.as_str()))
-    {
-        return Err("The Xugu transfer session does not match the requested target database".into());
-    }
-
-    let name = request.target_table_name(source_table);
-    let schema = &request.target_schema;
-    let preexisting = xugu_target_table_exists(state, target_pool_key, &request.target_database, schema, &name).await?;
-    if !preexisting && (!request.create_table || request.content == TransferContent::DataOnly) {
-        return Err(format!("Xugu target table '{schema}.{name}' does not exist"));
-    }
-    Ok(ResolvedTransferTargetTable { name, preexisting })
-}
-
-async fn xugu_target_table_exists(
-    state: &AppState,
-    target_pool_key: &str,
-    database: &str,
-    schema: &str,
-    name: &str,
-) -> Result<bool, String> {
-    // ALL_TABLES excludes views. Keep the comparison exact even if the catalog
-    // applies case-insensitive collation to the schema or table predicate.
-    let sql = format!(
-        "SELECT s.SCHEMA_NAME, t.TABLE_NAME FROM ALL_TABLES t \
-         JOIN ALL_SCHEMAS s ON s.DB_ID = t.DB_ID AND s.SCHEMA_ID = t.SCHEMA_ID \
-         WHERE t.DB_ID = CURRENT_DB_ID AND s.SCHEMA_NAME = {} AND t.TABLE_NAME = {}",
-        quote_string_literal(schema),
-        quote_string_literal(name)
-    );
-    let exact_name = |row: &[serde_json::Value]| {
-        json_string_cell(row, 0).as_deref() == Some(schema) && json_string_cell(row, 1).as_deref() == Some(name)
-    };
-    let matches = match execute_read_on_pool(state, target_pool_key, &sql).await {
-        Ok(result) => result.rows.iter().filter(|row| exact_name(row)).count(),
-        Err(error) => {
-            // An owned-table lookup proves existence only when the catalog and
-            // the active database and schema agree. A miss cannot override the
-            // original failure to read the general table catalog.
-            let no_catalog = || format!("Cannot confirm Xugu target table '{schema}.{name}': {error}");
-            if database.is_empty() {
-                return Err(no_catalog());
-            }
-            let sql = format!(
-                "SELECT s.SCHEMA_NAME, t.TABLE_NAME, CURRENT_DB(), CURRENT_SCHEMA FROM USER_TABLES t \
-                 JOIN USER_SCHEMAS s ON s.DB_ID = t.DB_ID AND s.SCHEMA_ID = t.SCHEMA_ID \
-                 WHERE t.DB_ID = CURRENT_DB_ID AND s.SCHEMA_NAME = {} AND t.TABLE_NAME = {}",
-                quote_string_literal(schema),
-                quote_string_literal(name)
-            );
-            let own = execute_read_on_pool(state, target_pool_key, &sql).await.map_err(|_| no_catalog())?;
-            let own_matches = own
-                .rows
-                .iter()
-                .filter(|row| {
-                    exact_name(row)
-                        && json_string_cell(row, 2).as_deref() == Some(database)
-                        && json_string_cell(row, 3).as_deref() == Some(schema)
-                })
-                .count();
-            if own_matches == 0 {
-                return Err(no_catalog());
-            }
-            own_matches
-        }
-    };
-    if matches > 1 {
-        return Err(format!("Xugu target table '{schema}.{name}' is ambiguous"));
-    }
-    Ok(matches == 1)
-}
-
-async fn xugu_target_key_definitions(
-    state: &AppState,
-    target_pool_key: &str,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<String>, String> {
-    let sql = format!(
-        "SELECT s.SCHEMA_NAME, t.TABLE_NAME, c.DEFINE FROM ALL_CONSTRAINTS c \
-         JOIN ALL_TABLES t ON t.DB_ID = c.DB_ID AND t.TABLE_ID = c.TABLE_ID \
-         JOIN ALL_SCHEMAS s ON s.DB_ID = t.DB_ID AND s.SCHEMA_ID = t.SCHEMA_ID \
-         WHERE t.DB_ID = CURRENT_DB_ID AND s.SCHEMA_NAME = {} AND t.TABLE_NAME = {} \
-         AND c.CONS_TYPE IN ('P', 'U') AND c.VALID = TRUE AND (c.ENABLE = TRUE OR c.ENABLE IS NULL)",
-        quote_string_literal(schema),
-        quote_string_literal(table)
-    );
-    let result = execute_read_on_pool(state, target_pool_key, &sql).await.map_err(|error| {
-        format!("Cannot confirm primary or unique keys of Xugu target table '{schema}.{table}': {error}")
-    })?;
-    Ok(result
-        .rows
-        .iter()
-        .filter(|row| {
-            json_string_cell(row, 0).as_deref() == Some(schema) && json_string_cell(row, 1).as_deref() == Some(table)
-        })
-        .filter_map(|row| json_string_cell(row, 2))
-        .collect())
-}
-
-fn xugu_key_matches_columns(definition: &str, quoted_columns: &[String]) -> bool {
-    // Xugu stores P/U DEFINE as a comma-separated list of double-quoted
-    // identifiers. Compare complete tokens to preserve column order and case.
-    let mut actual = transfer_ddl_tokens(definition, false).into_iter().map(|(start, end)| &definition[start..end]);
-    for (index, column) in quoted_columns.iter().enumerate() {
-        if (index > 0 && actual.next() != Some(",")) || actual.next() != Some(column.as_str()) {
-            return false;
-        }
-    }
-    actual.next().is_none()
 }
 
 /// Case folding must not merge two distinct source columns (`a` and `A`) into one target
@@ -2278,36 +2085,6 @@ fn rewrite_h2_schema_qualifier(ddl: &str, source_schema: &str, target_schema: &s
             })
             .into_owned()
     })
-}
-
-fn rewrite_xugu_schema_qualifier(ddl: &str, source_schema: &str, target_schema: &str) -> String {
-    if source_schema == target_schema || source_schema.is_empty() {
-        return ddl.to_string();
-    }
-    let source = format!("\"{}\"", source_schema.replace('"', "\"\""));
-    let target = format!("\"{}\"", target_schema.replace('"', "\"\""));
-    let tokens = transfer_ddl_tokens(ddl, false);
-    let mut output = String::with_capacity(ddl.len());
-    let mut previous = 0;
-    let token = |index: usize| tokens.get(index).map(|&(start, end)| &ddl[start..end]);
-    for (index, &(start, end)) in tokens.iter().enumerate() {
-        let previous_token = index.checked_sub(1).and_then(token);
-        if ddl[start..end] != source || token(index + 1) != Some(".") || previous_token == Some(".") {
-            continue;
-        }
-        let relation_name = previous_token.is_some_and(|previous| {
-            ["TABLE", "INDEX", "ON", "REFERENCES"].iter().any(|keyword| previous.eq_ignore_ascii_case(keyword))
-        });
-        // In a two-part sequence expression, the first name is the sequence
-        // itself. Only a three-part expression has a separate schema prefix.
-        if relation_name || token(index + 3) == Some(".") {
-            output.push_str(&ddl[previous..start]);
-            output.push_str(&target);
-            previous = end;
-        }
-    }
-    output.push_str(&ddl[previous..]);
-    output
 }
 
 pub fn rewrite_oracle_schema_qualifier(ddl: &str, source_schema: &str, target_schema: &str) -> String {
@@ -4783,8 +4560,8 @@ fn format_postgres_binary_sql_literal(
         return None;
     }
 
-    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))?;
-    if hex.len() % 2 != 0 || !hex.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit()) {
+    let hex = strip_postgres_bytea_hex_prefix(value)?;
+    if !is_postgres_bytea_hex_payload(hex) {
         return None;
     }
 
@@ -7330,7 +7107,11 @@ fn rewrite_transfer_source_table_ddl(
         // the cross-engine transfer swaps only that table option (#14635).
         renamed.map(|ddl| rewrite_mysql_target_table_engine(&ddl, source_db_type, target_db_type))
     } else if matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu)) {
-        Some(rewrite_xugu_schema_qualifier(sql, source_schema, target_schema))
+        // Xugu's Agent DDL contains quoted schema-qualified CREATE/ALTER/INDEX
+        // statements. Rewrite only code spans so schema names inside comments
+        // and string literals remain untouched; table casing is validated as
+        // Preserve for structure transfers.
+        Some(rewrite_double_quoted_schema_qualifier(sql, source_schema, target_schema))
     } else if matches!((source_db_type, target_db_type), (DatabaseType::SqlServer, DatabaseType::SqlServer)) {
         // SQL Server's reused DDL brackets the schema qualifier in the CREATE
         // TABLE head and in FOREIGN KEY ... REFERENCES; reusing it verbatim
@@ -7352,7 +7133,7 @@ fn rewrite_sqlserver_bracketed_schema_qualifier(ddl: &str, source_schema: &str, 
     let target_identifier = format!("[{}]", target_schema.replace(']', "]]"));
     let source_literal = format!("N'{}'", source_schema.replace('\'', "''"));
     let target_literal = format!("N'{}'", target_schema.replace('\'', "''"));
-    let tokens = transfer_ddl_tokens(ddl, true);
+    let tokens = sqlserver_ddl_tokens(ddl);
     let token_text = |token: &(usize, usize)| &ddl[token.0..token.1];
     let mut output = String::with_capacity(ddl.len());
     let mut previous = 0;
@@ -7398,7 +7179,7 @@ fn rewrite_sqlserver_bracketed_schema_qualifier(ddl: &str, source_schema: &str, 
     output
 }
 
-fn transfer_ddl_tokens(ddl: &str, bracket_identifiers: bool) -> Vec<(usize, usize)> {
+fn sqlserver_ddl_tokens(ddl: &str) -> Vec<(usize, usize)> {
     let bytes = ddl.as_bytes();
     let mut tokens = Vec::new();
     let mut position = 0;
@@ -7434,7 +7215,7 @@ fn transfer_ddl_tokens(ddl: &str, bracket_identifiers: bool) -> Vec<(usize, usiz
         if matches!(bytes[position], b'N' | b'n') && bytes.get(position + 1) == Some(&b'\'') {
             position += 1;
         }
-        if matches!(bytes[position], b'\'' | b'"') || (bracket_identifiers && bytes[position] == b'[') {
+        if matches!(bytes[position], b'\'' | b'"' | b'[') {
             let delimiter = if bytes[position] == b'[' { b']' } else { bytes[position] };
             position += 1;
             while position < bytes.len() {
@@ -9070,7 +8851,8 @@ fn json_value_f64(value: &serde_json::Value) -> Option<f64> {
 /// - no column needs INSERT-only handling such as `OVERRIDING SYSTEM VALUE`
 ///   for GENERATED ALWAYS identity columns.
 ///
-/// The paged INSERT path can be used before COPY sends its completion request.
+/// When any requirement fails — or when the COPY stream errors at runtime —
+/// the transfer falls back to the existing paged INSERT path unchanged.
 fn transfer_copy_fast_path_supported(
     pg_compat_transfer: bool,
     effective_mode: &TransferMode,
@@ -9122,26 +8904,16 @@ fn count_copy_text_rows(chunk: &[u8]) -> u64 {
 /// How often the COPY pipe polls the transfer cancellation flag between chunks.
 const COPY_CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-enum CopyTransferError {
-    BeforeFinish(String),
-    Finish(String),
-}
-
-impl From<String> for CopyTransferError {
-    fn from(message: String) -> Self {
-        Self::BeforeFinish(message)
-    }
-}
-
 /// Streams one table from the source pool to the target pool through the
 /// PostgreSQL COPY protocol: `COPY (SELECT ...) TO STDOUT` bytes are piped
 /// chunk-by-chunk into `COPY ... FROM STDIN` without decoding, so both servers
 /// handle all type formatting/parsing and the client never materializes the
 /// table. Returns the number of rows the target server reports as copied.
 ///
-/// Dropping the sink before finishing aborts COPY. Once finish is polled, the
-/// driver can send CopyDone before reading CommandComplete. A missing reply
-/// can leave committed rows on the target.
+/// Any error — including cancellation and inactivity timeout — leaves the
+/// target's COPY statement aborted atomically (dropping the sink sends
+/// `COPY FAIL`), so no partial rows survive and the caller can safely retry
+/// through the paged INSERT path.
 async fn transfer_table_via_copy(
     state: &AppState,
     transfer_id: &str,
@@ -9152,11 +8924,11 @@ async fn transfer_table_via_copy(
     inactivity_timeout: Option<std::time::Duration>,
     report_rows_interval: u64,
     on_rows: &mut impl FnMut(u64),
-) -> Result<u64, CopyTransferError> {
+) -> Result<u64, String> {
     let (source_pool, target_pool) =
         match (state.pool_handle(source_pool_key).await, state.pool_handle(target_pool_key).await) {
             (Some(PoolKind::Postgres(source)), Some(PoolKind::Postgres(target))) => (source, target),
-            _ => return Err("COPY fast path requires native PostgreSQL pools on both endpoints".to_string().into()),
+            _ => return Err("COPY fast path requires native PostgreSQL pools on both endpoints".to_string()),
         };
 
     crate::query::check_read_only_for_connection(state, target_pool_key, copy_in_sql).await?;
@@ -9167,7 +8939,7 @@ async fn transfer_table_via_copy(
     if db::postgres::postgres_client_has_text_encoding(&source_client)
         || db::postgres::postgres_client_has_text_encoding(&target_client)
     {
-        return Err("COPY byte piping requires matching native encodings".to_string().into());
+        return Err("COPY byte piping requires matching native encodings; using INSERT fallback".into());
     }
 
     // Open the read side first so an invalid source SELECT fails before the
@@ -9189,7 +8961,7 @@ async fn transfer_table_via_copy(
         if last_cancel_poll.elapsed() >= COPY_CANCEL_POLL_INTERVAL {
             last_cancel_poll = std::time::Instant::now();
             if is_cancelled(transfer_id).await {
-                return Err("Cancelled".to_string().into());
+                return Err("Cancelled".to_string());
             }
         }
 
@@ -9223,30 +8995,18 @@ async fn transfer_table_via_copy(
         }
     }
 
-    if is_cancelled(transfer_id).await {
-        return Err("Cancelled".to_string().into());
-    }
     // The target's CommandComplete tag is the authoritative row count.
     let finish_future = sink.as_mut().finish();
     let rows_copied = match inactivity_timeout {
         Some(window) => match tokio::time::timeout(window, finish_future).await {
             Ok(result) => result,
             Err(_) => {
-                return Err(CopyTransferError::Finish(format!(
-                    "COPY write timed out after {} seconds without progress. The target did not confirm completion; the outcome is unknown.",
-                    window.as_secs()
-                )));
+                return Err(format!("COPY write timed out after {} seconds without progress", window.as_secs()));
             }
         },
         None => finish_future.await,
     }
-    .map_err(|error| {
-        let mut message = format!("COPY write failed to complete: {error}");
-        if !error.as_db_error().is_some_and(|error| error.severity() == "ERROR") {
-            message.push_str(". The target did not confirm completion; the outcome is unknown.");
-        }
-        CopyTransferError::Finish(message)
-    })?;
+    .map_err(|error| format!("COPY write failed to complete: {error}"))?;
     Ok(rows_copied)
 }
 
@@ -9525,29 +9285,6 @@ async fn execute_transfer_create_table_ddl_on_pool(
     execute_transfer_ddl_on_pool(state, pool_key, &rewritten, db_type)
         .await
         .map_err(|error| format!("{original_error}; retry without unsupported MySQL collations failed: {error}"))
-}
-
-async fn execute_xugu_transfer_create_table(
-    state: &AppState,
-    pool_key: &str,
-    ddl: &str,
-    table: &str,
-) -> Result<(), String> {
-    let statements = transfer_ddl_statements(ddl, &DatabaseType::Xugu);
-    let Some((create, remaining)) = statements.split_first() else {
-        return Err(format!("No CREATE TABLE statement was available for '{table}'"));
-    };
-    // The target was absent at preflight. A duplicate inline constraint can
-    // fail CREATE too, so a name collision cannot authorize copying data.
-    execute_on_pool(state, pool_key, create)
-        .await
-        .map_err(|error| format!("Failed to create table '{table}': {error}"))?;
-    for statement in remaining {
-        execute_on_pool(state, pool_key, statement).await.map_err(|error| {
-            format!("Target table '{table}' was created with incomplete structure after a DDL error. {error}")
-        })?;
-    }
-    Ok(())
 }
 
 /// Only a collision naming the relation in the CREATE TABLE head can be a
@@ -10044,9 +9781,7 @@ async fn execute_on_pool_once(
             // resets for every row the server delivers, so a large table is no
             // longer cancelled just for taking longer than the timeout overall.
             let progress_clock = Arc::new(StreamProgressClock::new());
-            let skip_foreign_key_checks = MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS
-                .try_with(|target_key| target_key.as_deref() == Some(pool_key))
-                .unwrap_or(false);
+            let skip_foreign_key_checks = target_foreign_key_checks_disabled_for_pool(pool_key);
             if skip_foreign_key_checks && p.is_stateless_http_tunnel() {
                 return Err("Skipping foreign key checks requires a persistent MySQL session".into());
             }
@@ -10075,7 +9810,16 @@ async fn execute_on_pool_once(
         PoolKind::Sqlite(p) => {
             let p = p.clone();
             let progress_clock = Arc::new(StreamProgressClock::new());
-            db::sqlite::execute_query_with_max_rows_progress(&p, sql, max_rows, progress_clock, query_timeout).await
+            let skip_foreign_key_checks = target_foreign_key_checks_disabled_for_pool(pool_key);
+            db::sqlite::execute_query_with_max_rows_progress_and_foreign_key_policy(
+                &p,
+                sql,
+                max_rows,
+                progress_clock,
+                query_timeout,
+                skip_foreign_key_checks,
+            )
+            .await
         }
         PoolKind::ClickHouse(client) => {
             let client = client.clone();
@@ -12730,11 +12474,7 @@ pub async fn sort_tables_by_fk_dependency_cancellable(
             fetch_foreign_keys_for_tables(state, connection_id, database, schema, tables, cancel_transfer_id).await?;
         let dependencies = foreign_keys_by_table
             .iter()
-            .flat_map(|(table, fks)| {
-                fks.iter()
-                    .filter(move |fk| db_type != DatabaseType::Xugu || fk.ref_schema.as_deref() == Some(schema))
-                    .map(move |fk| (table.clone(), fk.ref_table.clone()))
-            })
+            .flat_map(|(table, fks)| fks.iter().map(move |fk| (table.clone(), fk.ref_table.clone())))
             .collect::<Vec<_>>();
         (dependencies, foreign_keys_by_table)
     };
@@ -13955,7 +13695,6 @@ async fn create_transfer_target_table(
     source_pool_key: &str,
     target_pool_key: &str,
     known_foreign_keys: &HashMap<String, Vec<db::ForeignKeyInfo>>,
-    prepared_ddl: Option<ddl_plan::PreparedTableDdl>,
     pending_fk_alters: &mut Vec<(String, String)>,
     target_table_preexisting: &mut bool,
     target_renamed_to_backup: bool,
@@ -14000,24 +13739,19 @@ async fn create_transfer_target_table(
     // confirmation dialog and the actual creation can never disagree on the DDL
     // or the names inside it. Rebuild mode additionally fails closed here when
     // source metadata cannot be trusted.
-    let mut prepared = match prepared_ddl {
-        Some(prepared) => prepared,
-        None => {
-            ddl_plan::prepare_table_ddl(
-                state,
-                request,
-                table,
-                target_table,
-                source_db_type,
-                target_db_type,
-                source_pool_key,
-                columns,
-                table_comment,
-                known_foreign_keys,
-            )
-            .await?
-        }
-    };
+    let mut prepared = ddl_plan::prepare_table_ddl(
+        state,
+        request,
+        table,
+        target_table,
+        source_db_type,
+        target_db_type,
+        source_pool_key,
+        columns,
+        table_comment,
+        known_foreign_keys,
+    )
+    .await?;
     if let Some(frozen) = request
         .oracle_packages
         .as_ref()
@@ -14052,9 +13786,6 @@ async fn create_transfer_target_table(
             request.drop_target_before_create,
         )
         .await?
-    } else if matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu)) {
-        execute_xugu_transfer_create_table(state, target_pool_key, &ddl, target_table).await?;
-        true
     } else {
         transfer_create_table_created(
             execute_transfer_create_table_ddl_on_pool(state, target_pool_key, &ddl, target_db_type, reused_source_ddl)
@@ -14109,7 +13840,6 @@ async fn transfer_table_inner<F, C>(
     pending_fk_alters: &mut Vec<(String, String)>,
     preexisting_backup_names: Option<&HashMap<String, String>>,
     target_cleared: bool,
-    prepared_xugu_table: Option<PreparedXuguTable>,
     mut progress_callback: F,
     mut source_count_callback: C,
 ) -> Result<TransferTableResult, String>
@@ -14148,30 +13878,17 @@ where
 
     let total_tables = request.tables.len();
     let pg_compat_transfer = is_postgres_compat_transfer(source_db_type, target_db_type);
-    let PreparedXuguTable {
-        target: ResolvedTransferTargetTable { name: target_table, preexisting: mut target_table_preexisting },
-        ddl: prepared_ddl,
-    } = match prepared_xugu_table {
-        Some(prepared) => prepared,
-        None if matches!((source_db_type, target_db_type), (DatabaseType::Xugu, DatabaseType::Xugu)) => {
-            let (_, mut prepared) =
-                prepare_xugu_tables(state, request, &[table.to_string()], source_pool_key, target_pool_key).await?;
-            prepared.remove(table).ok_or_else(|| format!("Missing Xugu transfer plan for '{table}'"))?
-        }
-        None => PreparedXuguTable {
-            target: resolve_transfer_target_table_name(
-                state,
-                request,
-                table,
-                target_pool_key,
-                target_db_type,
-                request.source_catalog.as_deref(),
-                request.target_catalog.as_deref(),
-            )
-            .await,
-            ddl: None,
-        },
-    };
+    let ResolvedTransferTargetTable { name: target_table, preexisting: mut target_table_preexisting } =
+        resolve_transfer_target_table_name(
+            state,
+            request,
+            table,
+            target_pool_key,
+            target_db_type,
+            request.source_catalog.as_deref(),
+            request.target_catalog.as_deref(),
+        )
+        .await;
     // Column renaming also breaks source-derived index/foreign-key/sequence metadata.
     let preserves_target_table_name = target_table == table && request.preserves_column_names();
 
@@ -14257,7 +13974,6 @@ where
                     source_pool_key,
                     target_pool_key,
                     known_foreign_keys,
-                    None,
                     pending_fk_alters,
                     &mut preexisting,
                     true,
@@ -14437,7 +14153,6 @@ where
             source_pool_key,
             target_pool_key,
             known_foreign_keys,
-            prepared_ddl,
             pending_fk_alters,
             &mut target_table_preexisting,
             target_renamed_to_backup,
@@ -14761,9 +14476,7 @@ where
         table_filter.is_some(),
         &col_names,
     ) {
-        let skip_foreign_key_checks = MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS
-            .try_with(|target_key| target_key.as_deref() == Some(target_pool_key))
-            .unwrap_or(false);
+        let skip_foreign_key_checks = target_foreign_key_checks_disabled_for_pool(target_pool_key);
         if let Some(copied) = Box::pin(mysql_local_copy::try_copy(
             state,
             request,
@@ -14798,7 +14511,9 @@ where
 
     // COPY fast path: PG-family append/overwrite transfers stream the whole
     // table through the COPY protocol instead of paged SELECT + multi-row
-    // INSERT. The paged path can take over before the target can commit COPY.
+    // INSERT — no per-batch statement parsing, no JSON round-trip. Any failure
+    // is atomic (the target's COPY statement aborts), so the paged INSERT loop
+    // below runs unchanged as a fallback.
     let mut copy_rows: Option<u64> = None;
     if table_filter.is_none()
         && transfer_copy_fast_path_supported(pg_compat_transfer, &effective_mode, overrides_postgres_system_values)
@@ -14871,11 +14586,10 @@ where
                     terminal: false,
                 });
             }
-            Err(CopyTransferError::BeforeFinish(error)) if error == "Cancelled" => return Err(error),
-            Err(CopyTransferError::BeforeFinish(error)) => {
+            Err(error) if error == "Cancelled" => return Err(error),
+            Err(error) => {
                 log::warn!("[transfer] {table}: COPY fast path unavailable ({error}); using paged INSERT transfer");
             }
-            Err(CopyTransferError::Finish(error)) => return Err(error),
         }
     }
     // Keyset paging state: when the source can page by key cursor, each page
@@ -14969,9 +14683,7 @@ where
     } else {
         None
     };
-    let skip_foreign_key_checks = MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS
-        .try_with(|target_key| target_key.as_deref() == Some(target_pool_key))
-        .unwrap_or(false);
+    let skip_foreign_key_checks = target_foreign_key_checks_disabled_for_pool(target_pool_key);
     if let (Some(source), Some(expected_rows)) = (compressed_reader.as_mut(), total_rows) {
         if expected_rows >= 40_000
             && source.binary_utf8()
@@ -15868,48 +15580,6 @@ pub async fn transfer_table_with_result<F, C>(
     pending_fk_alters: &mut Vec<(String, String)>,
     preexisting_backup_names: Option<&HashMap<String, String>>,
     target_cleared: bool,
-    progress_callback: F,
-    source_count_callback: C,
-) -> Result<TransferTableResult, String>
-where
-    F: FnMut(TransferProgress),
-    C: FnMut(Option<u64>),
-{
-    transfer_table_with_prepared_xugu_table(
-        state,
-        request,
-        table,
-        table_index,
-        source_db_type,
-        target_db_type,
-        source_pool_key,
-        target_pool_key,
-        known_foreign_keys,
-        pending_fk_alters,
-        preexisting_backup_names,
-        target_cleared,
-        None,
-        progress_callback,
-        source_count_callback,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn transfer_table_with_prepared_xugu_table<F, C>(
-    state: &Arc<AppState>,
-    request: &TransferRequest,
-    table: &str,
-    table_index: usize,
-    source_db_type: &DatabaseType,
-    target_db_type: &DatabaseType,
-    source_pool_key: &str,
-    target_pool_key: &str,
-    known_foreign_keys: &HashMap<String, Vec<db::ForeignKeyInfo>>,
-    pending_fk_alters: &mut Vec<(String, String)>,
-    preexisting_backup_names: Option<&HashMap<String, String>>,
-    target_cleared: bool,
-    prepared_xugu_table: Option<PreparedXuguTable>,
     mut progress_callback: F,
     mut source_count_callback: C,
 ) -> Result<TransferTableResult, String>
@@ -15952,13 +15622,13 @@ where
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(TRANSFER_PROGRESS_CHANNEL_CAPACITY);
     let (source_count_tx, mut source_count_rx) = tokio::sync::mpsc::channel(1);
     let operation_timeout_secs = current_transfer_operation_timeout_secs();
-    let checks_disabled_pool = MYSQL_TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS.try_with(Clone::clone).ok().flatten();
+    let checks_disabled_pool = TRANSFER_TARGET_WITHOUT_FOREIGN_KEY_CHECKS.try_with(Clone::clone).ok().flatten();
 
     let transfer_table = async move {
         let mut task_pending_fk_alters = Vec::new();
         let result = with_transfer_operation_timeout(
             operation_timeout_secs,
-            transfer_table_inner(
+            Box::pin(transfer_table_inner(
                 &state,
                 &request,
                 &table,
@@ -15971,14 +15641,13 @@ where
                 &mut task_pending_fk_alters,
                 preexisting_backup_names.as_ref(),
                 target_cleared,
-                prepared_xugu_table,
                 move |progress| {
                     try_send_transfer_progress(&progress_tx, progress);
                 },
                 move |source_count| {
                     let _ = source_count_tx.try_send(source_count);
                 },
-            ),
+            )),
         )
         .await;
         (result, task_pending_fk_alters)
@@ -16952,10 +16621,6 @@ for line in sys.stdin:
             redis_sentinel_master: String::new(),
             redis_sentinel_nodes: String::new(),
             redis_sentinel_username: String::new(),
-            redis_auth_mode: None,
-            redis_sentinel_auth_mode: None,
-            redis_password_provided: false,
-            redis_sentinel_password_provided: false,
             redis_sentinel_password: String::new(),
             redis_sentinel_tls: false,
             redis_cluster_nodes: String::new(),
@@ -17987,30 +17652,6 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
                 validate_transfer_database_pair(&legacy_request, &DatabaseType::Postgres, &DatabaseType::Postgres,)
                     .is_err()
             );
-        }
-
-        #[test]
-        fn xugu_structure_transfer_rejects_explicit_renames_but_data_only_allows_them() {
-            for target in ["ARCHIVED_ORDERS", "orders"] {
-                let mut request = TransferRequest {
-                    target_table_names: HashMap::from([("ORDERS".into(), target.into())]),
-                    ..base_request()
-                };
-                for content in [TransferContent::StructureOnly, TransferContent::StructureAndData] {
-                    request.content = content;
-                    assert!(validate_transfer_database_pair(&request, &DatabaseType::Xugu, &DatabaseType::Xugu)
-                        .unwrap_err()
-                        .contains("保留源表名"));
-                    for source in [DatabaseType::Mysql, DatabaseType::Oracle] {
-                        assert!(validate_transfer_database_pair(&request, &source, &DatabaseType::Xugu).is_ok());
-                    }
-                }
-                request.content = TransferContent::DataOnly;
-                assert!(validate_transfer_database_pair(&request, &DatabaseType::Xugu, &DatabaseType::Xugu).is_ok());
-                request.content = TransferContent::StructureOnly;
-                request.target_table_names.insert("ORDERS".into(), "ORDERS".into());
-                assert!(validate_transfer_database_pair(&request, &DatabaseType::Xugu, &DatabaseType::Xugu).is_ok());
-            }
         }
 
         #[test]
@@ -21117,37 +20758,25 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
 
     #[test]
     fn xugu_reused_ddl_rewrites_schema_only_in_code_spans() {
-        let ddl = r#"CREATE TABLE "Src"."表'--/*note*/" ("备注""名" VARCHAR(100) DEFAULT 'Don''t replace "Src"."ITEMS"',
-    "own" INT DEFAULT "Src"."Src".NEXTVAL, "external" INT DEFAULT "Other"."Src".NEXTVAL, "local" INT DEFAULT "Src".NEXTVAL);
-ALTER TABLE "Src"."表'--/*note*/" ADD CONSTRAINT "FK" FOREIGN KEY ("备注""名") REFERENCES "pre""Src"."P";
-CREATE INDEX "索引'--" ON "Src" /* separator */ ."表'--/*note*/" ("备注""名");
-ALTER TABLE "Src"."表'--/*note*/" ADD CONSTRAINT "SELF" FOREIGN KEY ("备注""名") REFERENCES "Src"."P";
--- "Src"."ITEMS" remains in this comment
-/* "Src"."ITEMS" also remains here */"#;
+        let ddl = "CREATE TABLE \"SRC\".\"ITEMS\" (\"NOTE\" VARCHAR(100) DEFAULT '\"SRC\".ITEMS');\n\
+                    ALTER TABLE \"SRC\".\"ITEMS\" ADD CONSTRAINT \"ITEMS_PK\" PRIMARY KEY (\"ID\");\n\
+                    CREATE INDEX \"ITEMS_NOTE_IDX\" ON \"SRC\".\"ITEMS\" (\"NOTE\");\n\
+                    -- \"SRC\".\"ITEMS\" remains in this comment";
         let rewritten = rewrite_transfer_source_table_ddl(
             ddl,
-            "Src",
-            "目\"标",
+            "SRC",
+            "DST",
             &DatabaseType::Xugu,
             &DatabaseType::Xugu,
             "ITEMS",
             "ITEMS",
         )
         .unwrap();
-        assert_eq!(
-            rewritten,
-            r#"CREATE TABLE "目""标"."表'--/*note*/" ("备注""名" VARCHAR(100) DEFAULT 'Don''t replace "Src"."ITEMS"',
-    "own" INT DEFAULT "目""标"."Src".NEXTVAL, "external" INT DEFAULT "Other"."Src".NEXTVAL, "local" INT DEFAULT "Src".NEXTVAL);
-ALTER TABLE "目""标"."表'--/*note*/" ADD CONSTRAINT "FK" FOREIGN KEY ("备注""名") REFERENCES "pre""Src"."P";
-CREATE INDEX "索引'--" ON "目""标" /* separator */ ."表'--/*note*/" ("备注""名");
-ALTER TABLE "目""标"."表'--/*note*/" ADD CONSTRAINT "SELF" FOREIGN KEY ("备注""名") REFERENCES "目""标"."P";
--- "Src"."ITEMS" remains in this comment
-/* "Src"."ITEMS" also remains here */"#
-        );
-        assert_eq!(
-            rewrite_xugu_schema_qualifier(r#"REFERENCES "源""'--"."P""#, "源\"'--", "Dst"),
-            r#"REFERENCES "Dst"."P""#
-        );
+        assert!(rewritten.contains("CREATE TABLE \"DST\".\"ITEMS\""));
+        assert!(rewritten.contains("ALTER TABLE \"DST\".\"ITEMS\""));
+        assert!(rewritten.contains("ON \"DST\".\"ITEMS\""));
+        assert!(rewritten.contains("DEFAULT '\"SRC\".ITEMS'"));
+        assert!(rewritten.contains("-- \"SRC\".\"ITEMS\" remains in this comment"));
         assert!(can_reuse_source_table_ddl(&DatabaseType::Xugu, &DatabaseType::Xugu, None, None, true));
         assert!(!can_reuse_source_table_ddl(&DatabaseType::Xugu, &DatabaseType::Xugu, None, None, false));
     }
@@ -22626,7 +22255,6 @@ PARTITION p_old VALUES LESS THAN (TO_DAYS('2026-01-01')))";
         let result = MongoDocumentResult {
             documents: vec![json!({"gmtModified": "ISODate(\"2026-08-31T10:14:01.105Z\")"})],
             raw_documents: None,
-            mongo_write_source: None,
             extended_documents: Some(vec![json!({
                 "gmtModified": {"$date": {"$numberLong": "1788161641105"}}
             })]),
@@ -22645,7 +22273,6 @@ PARTITION p_old VALUES LESS THAN (TO_DAYS('2026-01-01')))";
         let result = MongoDocumentResult {
             documents: vec![json!({"value": "text"})],
             raw_documents: None,
-            mongo_write_source: None,
             extended_documents: None,
             total: 1,
             total_is_exact: true,
@@ -22660,7 +22287,6 @@ PARTITION p_old VALUES LESS THAN (TO_DAYS('2026-01-01')))";
         let result = MongoDocumentResult {
             documents: vec![json!({"gmtModified": "ISODate(\"2026-08-31T10:14:01.105Z\")"})],
             raw_documents: None,
-            mongo_write_source: None,
             extended_documents: Some(vec![json!({
                 "gmtModified": {"$date": {"$numberLong": "1788161641105"}}
             })]),
@@ -22680,7 +22306,6 @@ PARTITION p_old VALUES LESS THAN (TO_DAYS('2026-01-01')))";
         let result = MongoDocumentResult {
             documents: vec![json!({"id": 1}), json!({"id": 2})],
             raw_documents: None,
-            mongo_write_source: None,
             extended_documents: Some(vec![json!({"id": {"$numberInt": "1"}})]),
             total: 2,
             total_is_exact: true,
@@ -24684,6 +24309,25 @@ PARTITION p_old VALUES LESS THAN (TO_DAYS('2026-01-01')))";
     }
 
     #[test]
+    fn postgres_insert_formats_text_protocol_bytea_hex_as_binary_literal() {
+        let sql = generate_insert_typed(
+            &[String::from("id"), String::from("payload"), String::from("note")],
+            &[Some(String::from("integer")), Some(String::from("BYTEA")), Some(String::from("text"))],
+            &[vec![json!(1), json!(r"\x48656c6c6f"), json!("note")]],
+            "files",
+            "public",
+            &DatabaseType::Postgres,
+            None,
+        );
+
+        assert_eq!(
+            sql,
+            r#"INSERT INTO "public"."files" ("id", "payload", "note") VALUES
+(1, decode('48656c6c6f', 'hex'), 'note')"#
+        );
+    }
+
+    #[test]
     fn mysql_insert_formats_blob_prefixed_hex_as_binary_literal() {
         let sql = generate_insert_typed(
             &[String::from("id"), String::from("payload"), String::from("empty_blob"), String::from("note")],
@@ -25744,10 +25388,6 @@ SELECT 1 FROM dual"#
             redis_sentinel_master: String::new(),
             redis_sentinel_nodes: String::new(),
             redis_sentinel_username: String::new(),
-            redis_auth_mode: None,
-            redis_sentinel_auth_mode: None,
-            redis_password_provided: false,
-            redis_sentinel_password_provided: false,
             redis_sentinel_password: String::new(),
             redis_sentinel_tls: false,
             redis_cluster_nodes: String::new(),

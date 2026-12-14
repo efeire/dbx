@@ -2,7 +2,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  clearTabWindowTransfer,
   consumeDetachedTabTransfer,
   createTabWindowGroupTransfer,
   createDetachedTabWindow,
@@ -15,7 +14,6 @@ import {
   otherTabWindowsMayUseSchema,
   storeDetachedTabTransfer,
   tabWindowTransferEntries,
-  tabsUseSchema,
   type TabWindowInfoRequest,
   type TabWindowTransferPayload,
 } from "@/lib/tabs/tabWindowTransfer";
@@ -80,12 +78,6 @@ afterEach(() => {
 });
 
 describe("detached tab window role", () => {
-  it("removes the durable transfer snapshot when the source releases it", async () => {
-    await storeDetachedTabTransfer(transfer);
-    clearTabWindowTransfer(transfer.transferId);
-    await vi.waitFor(() => expect(bridge.invoke).toHaveBeenCalledWith("delete_detached_tab_handoff", expect.objectContaining({ tabId: expect.stringContaining(transfer.transferId) })));
-  });
-
   it("announces a newly created workspace and clamps its placement before showing it", async () => {
     expect(await createDetachedTabWindow(transfer, { x: 1490, y: 900 })).toBe(true);
     expect(bridge.created).toHaveBeenCalledWith(`dbx-tab-${transfer.transferId}`, expect.objectContaining({ x: 300, y: 112, width: 1200, height: 800 }));
@@ -137,19 +129,6 @@ describe("window transfer event routing", () => {
 
 describe("schema checks in other windows", () => {
   const scope = { connectionId: "pg", database: "app", schema: "public" };
-
-  it("checks the actual execution target of a multi-database result", () => {
-    const tab = {
-      connectionId: "editor",
-      database: "different",
-      schema: "scratch",
-      resultRuns: [{ multiDbExecution: { target: scope } }],
-    } as QueryTab;
-    expect(tabsUseSchema([tab], scope)).toBe(true);
-    expect(tabsUseSchema([tab], { ...scope, connectionId: "other" })).toBe(false);
-    expect(tabsUseSchema([tab], { ...scope, database: "other" })).toBe(false);
-    expect(tabsUseSchema([tab], { ...scope, schema: "other" })).toBe(false);
-  });
 
   it.each([true, false, undefined])("blocks unless each workspace confirms the schema is clear (%j)", async (schemaInUse) => {
     const unlisten = vi.fn();
