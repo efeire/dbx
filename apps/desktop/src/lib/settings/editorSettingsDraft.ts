@@ -54,6 +54,7 @@ export const EDITOR_SETTINGS_DRAFT_KEYS = [
   "sortCompletionColumnsAlphabetically",
   "selectFirstCompletionOnOpen",
   "compactSqlCompletionSources",
+  "completionEnterMode",
   "completionAutoActivationDelayMs",
   "wordWrap",
   "showWhitespace",

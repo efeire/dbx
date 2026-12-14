@@ -97,6 +97,7 @@ function createHarness(options: {
     extractFunction("tabKeyAcceptsCompletion"),
     extractFunction("handleTabWithoutAcceptingCompletion"),
     extractFunction("performNormalTab"),
+    "let manualSelection = null;",
     extractFunction("handleEnter"),
     extractFunction("clearPendingCompletionEnter"),
     extractFunction("insertNewlineWithoutCompletion"),
@@ -157,6 +158,7 @@ function createHarness(options: {
         sqlFormatter: { useTabs: false, tabWidth: 2 },
         shortcuts: { ...DEFAULT_SHORTCUT_SETTINGS, acceptCompletion: options.acceptCompletionShortcut ?? DEFAULT_SHORTCUT_SETTINGS.acceptCompletion },
         selectFirstCompletionOnOpen: options.selectFirstCompletionOnOpen ?? false,
+        completionEnterMode: "always",
         sqlServerSpaceConfirmsCompletion: options.sqlServerSpaceConfirmsCompletion ?? true,
       },
     },
@@ -207,7 +209,7 @@ describe("QueryEditor completion Tab keymap", () => {
     expect(harness.consumeSqlCompletionAutoStartSuppression()).toBe(false);
   });
 
-  it("accepts the selected completion on Enter only in first-option mode", () => {
+  it("accepts the selected completion on Enter in always mode", () => {
     const acceptCompletion = vi.fn(() => true);
     const closeCompletion = vi.fn(() => true);
     const insertNewlineKeepIndent = vi.fn(() => true);

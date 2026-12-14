@@ -907,6 +907,7 @@ const editSequenceCompletionEnabled = ref(settingsStore.editorSettings.sequenceC
 const showSqlServerSpaceConfirmsCompletion = computed(() => hasSqlServerConnection.value || settingsStore.editorSettings.sqlServerSpaceConfirmsCompletion || editSqlServerSpaceConfirmsCompletion.value);
 const editSortCompletionColumnsAlphabetically = ref(settingsStore.editorSettings.sortCompletionColumnsAlphabetically);
 const editSelectFirstCompletionOnOpen = ref(settingsStore.editorSettings.selectFirstCompletionOnOpen);
+const editCompletionEnterMode = ref(settingsStore.editorSettings.completionEnterMode);
 const editCompactSqlCompletionSources = ref(settingsStore.editorSettings.compactSqlCompletionSources);
 const editCompletionAutoActivationDelayMs = ref<string | number>(settingsStore.editorSettings.completionAutoActivationDelayMs);
 const editCompletionTriggerMode = ref<SqlCompletionTriggerMode>(settingsStore.editorSettings.completionTriggerMode);
@@ -1483,6 +1484,7 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     sequenceCompletionEnabled: editSequenceCompletionEnabled.value,
     sortCompletionColumnsAlphabetically: editSortCompletionColumnsAlphabetically.value,
     selectFirstCompletionOnOpen: editSelectFirstCompletionOnOpen.value,
+    completionEnterMode: editCompletionEnterMode.value,
     compactSqlCompletionSources: editCompactSqlCompletionSources.value,
     completionAutoActivationDelayMs: normalizeCompletionAutoActivationDelayDraft(editCompletionAutoActivationDelayMs.value),
     completionTriggerMode: editCompletionTriggerMode.value,
@@ -2259,6 +2261,7 @@ function syncEditorSettingsDraftFromStore() {
   editSequenceCompletionEnabled.value = settingsStore.editorSettings.sequenceCompletionEnabled;
   editSortCompletionColumnsAlphabetically.value = settingsStore.editorSettings.sortCompletionColumnsAlphabetically;
   editSelectFirstCompletionOnOpen.value = settingsStore.editorSettings.selectFirstCompletionOnOpen;
+  editCompletionEnterMode.value = settingsStore.editorSettings.completionEnterMode;
   editCompactSqlCompletionSources.value = settingsStore.editorSettings.compactSqlCompletionSources;
   editCompletionAutoActivationDelayMs.value = settingsStore.editorSettings.completionAutoActivationDelayMs;
   editCompletionTriggerMode.value = settingsStore.editorSettings.completionTriggerMode;
@@ -2483,6 +2486,7 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   sequenceCompletionEnabled: editSequenceCompletionEnabled,
   sortCompletionColumnsAlphabetically: editSortCompletionColumnsAlphabetically,
   selectFirstCompletionOnOpen: editSelectFirstCompletionOnOpen,
+  completionEnterMode: editCompletionEnterMode,
   compactSqlCompletionSources: editCompactSqlCompletionSources,
   completionAutoActivationDelayMs: editCompletionAutoActivationDelayMs,
   wordWrap: editWordWrap,
@@ -3191,6 +3195,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSequenceCompletionEnabled.value = DEFAULT_EDITOR_SETTINGS.sequenceCompletionEnabled;
     editSortCompletionColumnsAlphabetically.value = DEFAULT_EDITOR_SETTINGS.sortCompletionColumnsAlphabetically;
     editSelectFirstCompletionOnOpen.value = DEFAULT_EDITOR_SETTINGS.selectFirstCompletionOnOpen;
+    editCompletionEnterMode.value = DEFAULT_EDITOR_SETTINGS.completionEnterMode;
     editCompactSqlCompletionSources.value = DEFAULT_EDITOR_SETTINGS.compactSqlCompletionSources;
     editCompletionAutoActivationDelayMs.value = DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs;
     editCompletionTriggerMode.value = DEFAULT_EDITOR_SETTINGS.completionTriggerMode;
@@ -3436,6 +3441,7 @@ function resetAllDefaults() {
   editSequenceCompletionEnabled.value = DEFAULT_EDITOR_SETTINGS.sequenceCompletionEnabled;
   editSortCompletionColumnsAlphabetically.value = DEFAULT_EDITOR_SETTINGS.sortCompletionColumnsAlphabetically;
   editSelectFirstCompletionOnOpen.value = DEFAULT_EDITOR_SETTINGS.selectFirstCompletionOnOpen;
+  editCompletionEnterMode.value = DEFAULT_EDITOR_SETTINGS.completionEnterMode;
   editCompactSqlCompletionSources.value = DEFAULT_EDITOR_SETTINGS.compactSqlCompletionSources;
   editCompletionAutoActivationDelayMs.value = DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs;
   editCompletionMatchMode.value = DEFAULT_EDITOR_SETTINGS.completionMatchMode;
@@ -9253,16 +9259,6 @@ onUnmounted(() => {
                     </div>
                     <div data-settings-search-id="editor-compact-sql-completion-sources" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
                       <div class="space-y-1">
-                        <Label for="editor-select-first-completion-on-open">{{ t("settings.selectFirstCompletionOnOpen") }}</Label>
-                        <p class="text-xs text-muted-foreground">
-                          {{ t("settings.selectFirstCompletionOnOpenDescription") }}
-                        </p>
-                      </div>
-                      <Switch id="editor-select-first-completion-on-open" v-model="editSelectFirstCompletionOnOpen" class="mt-0.5" />
-                    </div>
-
-                    <div data-settings-search-id="editor-compact-sql-completion-sources" class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                      <div class="space-y-1">
                         <Label for="editor-compact-sql-completion-sources">{{ t("settings.compactSqlCompletionSources") }}</Label>
                         <p class="text-xs text-muted-foreground">
                           {{ t("settings.compactSqlCompletionSourcesDescription") }}
@@ -9273,6 +9269,18 @@ onUnmounted(() => {
                     <SettingsRow data-settings-search-id="editor-select-first-completion-on-open" :label="t('settings.selectFirstCompletionOnOpen')" :description="t('settings.selectFirstCompletionOnOpenDescription')" control-id="editor-select-first-completion-on-open"
                       ><Switch id="editor-select-first-completion-on-open" v-model="editSelectFirstCompletionOnOpen" class="mt-0.5"
                     /></SettingsRow>
+                    <SettingsRow data-settings-search-id="editor-completion-enter-mode" :label="t('settings.completionEnterMode')" control-id="editor-completion-enter-mode">
+                      <Select v-model="editCompletionEnterMode">
+                        <SelectTrigger id="editor-completion-enter-mode" class="h-8 w-auto max-w-full gap-2">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="manual">{{ t("settings.completionEnterManual") }}</SelectItem>
+                          <SelectItem value="always">{{ t("settings.completionEnterAlways") }}</SelectItem>
+                          <SelectItem value="newline">{{ t("settings.completionEnterNewline") }}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </SettingsRow>
 
                     <SettingsRow data-settings-search-id="editor-completion-auto-activation-delay" :label="t('settings.completionAutoActivationDelay')" :description="t('settings.completionAutoActivationDelayDescription')" control-id="editor-completion-auto-activation-delay">
                       <Input

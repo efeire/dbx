@@ -1117,6 +1117,7 @@ export interface EditorSettings {
   sortCompletionColumnsAlphabetically: boolean;
   selectFirstCompletionOnOpen: boolean;
   compactSqlCompletionSources: boolean;
+  completionEnterMode: "manual" | "always" | "newline";
   /** Delay before the completion popup opens after typing, in milliseconds (#15340). */
   completionAutoActivationDelayMs: number;
   completionAutoActivationDelayDefaultVersion: number;
@@ -1612,6 +1613,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   sortCompletionColumnsAlphabetically: true,
   selectFirstCompletionOnOpen: true,
   compactSqlCompletionSources: true,
+  completionEnterMode: "manual",
   completionAutoActivationDelayMs: 50,
   completionAutoActivationDelayDefaultVersion: COMPLETION_AUTO_ACTIVATION_DELAY_DEFAULT_VERSION,
   wordWrap: false,
@@ -1902,6 +1904,10 @@ function normalizeUiScale(value: unknown): number {
 
 export const MIN_COMPLETION_AUTO_ACTIVATION_DELAY_MS = 0;
 export const MAX_COMPLETION_AUTO_ACTIVATION_DELAY_MS = 5000;
+
+function normalizeCompletionEnterMode(value: unknown): EditorSettings["completionEnterMode"] {
+  return value === "always" || value === "newline" ? value : DEFAULT_EDITOR_SETTINGS.completionEnterMode;
+}
 
 export function normalizeCompletionAutoActivationDelay(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs;
@@ -2471,6 +2477,7 @@ export function normalizeEditorSettings(settings: Partial<EditorSettings>, exist
     sortCompletionColumnsAlphabetically: typeof settings.sortCompletionColumnsAlphabetically === "boolean" ? settings.sortCompletionColumnsAlphabetically : DEFAULT_EDITOR_SETTINGS.sortCompletionColumnsAlphabetically,
     selectFirstCompletionOnOpen: typeof settings.selectFirstCompletionOnOpen === "boolean" ? settings.selectFirstCompletionOnOpen : DEFAULT_EDITOR_SETTINGS.selectFirstCompletionOnOpen,
     compactSqlCompletionSources: typeof settings.compactSqlCompletionSources === "boolean" ? settings.compactSqlCompletionSources : (existing?.compactSqlCompletionSources ?? DEFAULT_EDITOR_SETTINGS.compactSqlCompletionSources),
+    completionEnterMode: normalizeCompletionEnterMode(settings.completionEnterMode),
     completionAutoActivationDelayMs:
       !hasCurrentCompletionDelayDefault && settings.completionAutoActivationDelayMs === LEGACY_DEFAULT_COMPLETION_AUTO_ACTIVATION_DELAY_MS ? DEFAULT_EDITOR_SETTINGS.completionAutoActivationDelayMs : normalizeCompletionAutoActivationDelay(settings.completionAutoActivationDelayMs),
     completionAutoActivationDelayDefaultVersion,
@@ -3572,6 +3579,7 @@ export const useSettingsStore = defineStore("settings", () => {
     if (partial.sortCompletionColumnsAlphabetically !== undefined) editorSettings.value.sortCompletionColumnsAlphabetically = partial.sortCompletionColumnsAlphabetically === true;
     if (partial.selectFirstCompletionOnOpen !== undefined) editorSettings.value.selectFirstCompletionOnOpen = partial.selectFirstCompletionOnOpen === true;
     if (partial.compactSqlCompletionSources !== undefined) editorSettings.value.compactSqlCompletionSources = partial.compactSqlCompletionSources === true;
+    if (partial.completionEnterMode !== undefined) editorSettings.value.completionEnterMode = normalizeCompletionEnterMode(partial.completionEnterMode);
     if (partial.completionAutoActivationDelayMs !== undefined) {
       editorSettings.value.completionAutoActivationDelayMs = normalizeCompletionAutoActivationDelay(partial.completionAutoActivationDelayMs);
       // Stamping the current version marks this as a deliberate choice (see
