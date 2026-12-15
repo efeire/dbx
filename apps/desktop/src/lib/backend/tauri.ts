@@ -1610,6 +1610,7 @@ export async function listSqlFilesInFolder(folderPath: string, fileFilter?: stri
 
 export type SqlFileContentMatch = import("@/lib/savedSql/savedSqlSearch").SavedSqlSearchMatchResult & {
   path: string;
+  contentHash?: string;
 };
 
 export interface SqlFileContentSearchResult {
@@ -1618,8 +1619,8 @@ export interface SqlFileContentSearchResult {
   truncated: boolean;
 }
 
-export async function searchSqlFileContents(roots: string[], query: string, fileFilter?: string): Promise<SqlFileContentSearchResult> {
-  return invoke("search_sql_file_contents", { roots, query, fileFilter });
+export async function searchSqlFileContents(roots: string[], query: string, fileFilter?: string, includeContentHash?: boolean): Promise<SqlFileContentSearchResult> {
+  return invoke("search_sql_file_contents", { roots, query, fileFilter, includeContentHash });
 }
 
 export async function createSqlFileInFolder(rootPath: string, directoryPath: string, fileName: string): Promise<string> {
@@ -3960,7 +3961,15 @@ export interface DownloadedUpdate {
   is_promoted?: boolean;
 }
 
+export interface UpdateDownloadRoute {
+  source: string;
+  fallback_from: string | null;
+  rate_limited: boolean;
+  retry: { attempt: number; limit: number; seconds: number } | null;
+}
+
 export interface UpdateDownloadProgress {
+  route?: UpdateDownloadRoute;
   attempt_id: string;
   version: string;
   downloaded: number;
@@ -6472,6 +6481,8 @@ export interface TransferRequest {
   targetTableNameCase: TransferTableNameCase;
   targetColumnNameCase?: TransferColumnNameCase;
   quoteTargetColumnNames: boolean;
+  /** When true, omit NOT NULL constraints on non-primary-key columns when creating target tables. */
+  stripNotNull?: boolean;
   ownershipPolicy?: TransferOwnershipPolicy;
   batchSize: number;
   /** Per-operation timeout for this transfer. Undefined inherits each connection; 0 disables the limit. */
