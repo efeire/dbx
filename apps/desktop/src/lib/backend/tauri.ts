@@ -6483,6 +6483,7 @@ export interface TransferRequest {
   quoteTargetColumnNames: boolean;
   /** When true, omit NOT NULL constraints on non-primary-key columns when creating target tables. */
   stripNotNull?: boolean;
+  transactionPerTable?: boolean;
   ownershipPolicy?: TransferOwnershipPolicy;
   batchSize: number;
   /** Per-operation timeout for this transfer. Undefined inherits each connection; 0 disables the limit. */
@@ -7033,7 +7034,7 @@ export interface DatabaseExportSelectedObject {
 
 export interface PlannedDatabaseExportFile {
   path: string;
-  role: "definition" | "data";
+  role: "definition" | "data" | "postData";
   objects: DatabaseExportSelectedObject[];
 }
 

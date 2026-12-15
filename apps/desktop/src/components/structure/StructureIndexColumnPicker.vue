@@ -122,7 +122,7 @@ function focusOption(event: KeyboardEvent, direction: 1 | -1) {
           :data-selected="selectedPositions.has(column.name)"
           :title="column.name + (column.dataType ? ' (' + column.dataType + ')' : '')"
         >
-          <label class="grid min-h-8 min-w-0 flex-1 cursor-inherit grid-cols-[14px_20px_minmax(0,1fr)_auto] items-center gap-1.5 px-2 py-1.5">
+          <label class="dbx-data-text grid min-h-8 min-w-0 flex-1 cursor-inherit grid-cols-[14px_20px_minmax(0,1fr)_auto] items-center gap-1.5 px-2 py-1.5">
             <input ref="optionInputs" type="checkbox" class="h-3.5 w-3.5 shrink-0 cursor-inherit accent-primary" :checked="selectedPositions.has(column.name)" :disabled="column.disabled" :aria-label="column.name" :data-index-column="column.name" @change="emit('toggle', column.name)" />
             <span class="text-center text-px-10 font-medium tabular-nums text-muted-foreground" aria-hidden="true">{{ selectedPositions.get(column.name) ?? "" }}</span>
             <span class="min-w-0 truncate" :class="{ 'font-medium': selectedPositions.has(column.name) }">{{ column.name }}</span>

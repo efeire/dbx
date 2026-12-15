@@ -1293,6 +1293,14 @@ describe("TableStructureEditor column index actions", () => {
     expect(mocks.executeBatch).not.toHaveBeenCalled();
   });
 
+  it("keeps index option labels in the data font role when operation fonts differ", async () => {
+    loadMetadata([{ name: "idx_region", columns: ["region"], is_unique: false, is_primary: false }]);
+    const { root } = await mountIndexSafetyEditor();
+    const option = indexRow(root).querySelector('[data-index-column="region"]');
+    expect(option?.closest("label")?.classList.contains("dbx-data-text")).toBe(true);
+    expect(document.querySelector<HTMLElement>("table.structure-edit-grid.dbx-data-grid-font-family")?.style.getPropertyValue("--dbx-data-font-size")).toBe("var(--structure-font-size)");
+  });
+
   it("moves a newly selected column to the front of a composite index while other keys are filtered out", async () => {
     loadMetadata([{ name: "idx_region_email", columns: ["region", "email"], is_unique: false, is_primary: false }]);
     const { root } = await mountIndexSafetyEditor();
@@ -1418,6 +1426,41 @@ describe("TableStructureEditor column index actions", () => {
     expect(fieldRow(root, "email").classList.contains("structure-column-unique-key")).toBe(true);
     expect(fieldRow(root, "location").classList.contains("structure-column-spatial-key")).toBe(true);
     expect(indexRow(root, 3).classList.contains("structure-index-spatial-key")).toBe(true);
+  });
+
+  it("explains field and index key icons on hover without duplicate native titles", async () => {
+    loadMetadata([
+      { name: "uk_email", columns: ["email"], is_unique: true, is_primary: false },
+      { name: "idx_email_region", columns: ["email", "region"], is_unique: false, is_primary: false },
+      { name: "ft_email", columns: ["email"], is_unique: false, is_primary: false, index_type: "FULLTEXT" },
+      { name: "sp_location", columns: ["location"], is_unique: false, is_primary: false, index_type: "SPATIAL" },
+    ]);
+    const root = await mountStructureEditor();
+    const emailIcons = [...fieldRow(root, "email").querySelectorAll<HTMLElement>("[data-index-kind]")];
+    expect(emailIcons.map((icon) => icon.getAttribute("aria-label")?.split("\n", 1)[0])).toEqual(["grid.columnUniqueIndexHint", "grid.columnRegularIndexHint", "grid.columnFulltextIndexHint"]);
+    expect(emailIcons.map((icon) => icon.getAttribute("aria-label"))).toEqual([expect.stringContaining("uk_email"), expect.stringContaining("idx_email_region"), expect.stringContaining("ft_email")]);
+    expect(emailIcons.every((icon) => !icon.hasAttribute("title"))).toBe(true);
+
+    const locationIcons = [...fieldRow(root, "location").querySelectorAll<HTMLElement>("[data-index-kind]")];
+    expect(locationIcons.map((icon) => icon.getAttribute("aria-label")?.split("\n", 1)[0])).toEqual(["grid.columnSpatialIndexHint"]);
+
+    const trigger = emailIcons[0]!.parentElement!;
+    const match = vi.spyOn(trigger, "matches").mockImplementation((selector) => selector === ":hover");
+    try {
+      trigger.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+      await vi.waitFor(() => {
+        const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]');
+        expect(tooltip?.textContent).toContain("grid.columnUniqueIndexHint");
+        expect(tooltip?.textContent).toContain("uk_email");
+      });
+    } finally {
+      match.mockRestore();
+    }
+
+    const spatialIndexIcon = indexRow(root, 3).querySelector<HTMLElement>("[data-index-row-kind]")!;
+    expect(spatialIndexIcon.dataset.indexRowKind).toBe("spatial");
+    expect(spatialIndexIcon.getAttribute("aria-label")).toBe("grid.columnSpatialIndexHint");
+    expect(spatialIndexIcon.hasAttribute("title")).toBe(false);
   });
 
   it("disables incompatible special indexes and adding another column to a spatial index", async () => {
