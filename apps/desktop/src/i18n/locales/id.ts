@@ -10397,6 +10397,8 @@ export default withEnglishFallback({
     transferMode: "Mode transfer",
     modeAppend: "Tambahkan (INSERT)",
     modeOverwrite: "Timpa (TRUNCATE + INSERT)",
+    modeSkipDuplicates: "Lewati kunci duplikat",
+    skipDuplicatesHint: "Hanya MySQL langsung. Menyisipkan per baris dan melewati konflik kunci utama atau unik. Lebih lambat, baris sebelumnya tetap ada jika terjadi kesalahan.",
     modeUpsert: "Upsert (INSERT atau UPDATE berdasarkan PK)",
     targetTableNameCase: "Kapitalisasi nama tabel target",
     targetColumnNameCase: "Kapitalisasi nama kolom target",

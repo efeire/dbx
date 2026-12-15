@@ -10386,6 +10386,8 @@ export default withEnglishFallback({
     transferMode: "Aktarım modu",
     modeAppend: "Ekle (INSERT)",
     modeOverwrite: "Üzerine yaz (TRUNCATE + INSERT)",
+    modeSkipDuplicates: "Yinelenen anahtarları atla",
+    skipDuplicatesHint: "Yalnızca doğrudan MySQL. Satır satır ekler, birincil ve benzersiz anahtar çakışmalarını atlar. Daha yavaştır ve hatada eklenen satırlar korunur.",
     modeUpsert: "Upsert (PK'ye göre INSERT veya UPDATE)",
     targetTableNameCase: "Hedef tablo adı harf durumu",
     targetColumnNameCase: "Hedef sütun adı harf durumu",

@@ -10391,6 +10391,8 @@ export default withEnglishFallback({
     transferMode: "Köçürmə rejimi",
     modeAppend: "Əlavə et (INSERT)",
     modeOverwrite: "Üzərinə yaz (TRUNCATE + INSERT)",
+    modeSkipDuplicates: "Təkrar açarları ötür",
+    skipDuplicatesHint: "Yalnız birbaşa MySQL. Sətir-sətir əlavə edir, əsas və unikal açar təkrarlarını ötürür. Daha yavaşdır və xəta zamanı əlavə edilmiş sətirlər qalır.",
     modeUpsert: "Əlavə et və ya yenilə (PK üzrə INSERT və ya UPDATE)",
     targetTableNameCase: "Hədəf cədvəl adının hərf registri",
     targetColumnNameCase: "Hədəf sütun adının hərf registri",

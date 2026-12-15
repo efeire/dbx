@@ -10331,6 +10331,8 @@ export default withEnglishFallback({
     transferMode: "Tryb transferu",
     modeAppend: "Dołącz (INSERT)",
     modeOverwrite: "Nadpisz (TRUNCATE + INSERT)",
+    modeSkipDuplicates: "Pomiń duplikaty kluczy",
+    skipDuplicatesHint: "Tylko bezpośrednie MySQL. Wolniejsze wstawianie po jednym wierszu z pominięciem duplikatów kluczy głównych i unikatowych. Błąd nie cofa wcześniejszych zmian.",
     modeUpsert: "Wstaw lub zaktualizuj (INSERT lub UPDATE wg PK)",
     targetTableNameCase: "Wielkość liter nazwy tabeli docelowej",
     targetColumnNameCase: "Wielkość liter nazwy kolumny docelowej",
