@@ -91,6 +91,7 @@ vi.mock("@/components/common/ProductionContextBadge.vue", () => ({ default: { na
 
 import EditorToolbar from "../EditorToolbar.vue";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { useSettingsStore } from "@/stores/settingsStore";
 import type { ConnectionConfig, DatabaseType, ObjectSourceKind } from "@/types/database";
 
 function createHost(): HTMLDivElement {
@@ -107,6 +108,7 @@ describe("EditorToolbar consolidated object source Save to... & Write to Databas
     document.body.innerHTML = "";
     pinia = createPinia();
     setActivePinia(pinia);
+    useSettingsStore().editorSettings.toolbarItems.showPrimaryLabels = true;
     i18n = createI18n({
       legacy: false,
       locale: "zh-CN",
