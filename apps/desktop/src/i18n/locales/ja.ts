@@ -12057,7 +12057,7 @@ export default withEnglishFallback({
     tabGroupRowsDescription: "タブバーが上または下に配置されていて、グループ化が有効な場合にのみ適用されます。グループは専用の行に表示され、選択したグループのタブは次の行に表示されます。",
     linuxFloatingFrame: "ウィンドウの透明効果",
     linuxFloatingFrameDescription: "サポートされているデスクトップで透明な枠線を自動的に有効にします。ウィンドウがちらつく場合は無効にでき、適用して DBX を再起動すると反映されます。環境変数の設定が優先されます。",
-    shortcutExecuteAllSql: "すべての SQL を実行",
+    shortcutExecuteAllSql: "選択範囲を実行（未選択時はすべての SQL を実行）",
     showConnectionGroupPath: "クエリ接続の完全なグループパスを表示",
     showConnectionGroupPathDescription: "有効にすると、クエリページ右上の接続セレクターで接続名の前に完全なグループパスが表示されます。無効にすると接続名のみが表示されます。",
     queryResultMaxRowsUnlimitedDescription: "行数の上限を設けません。クエリ、テーブルデータ、ストアドプロシージャ、継続読み込みでは、データベースが返すすべての行を取得します。大量のデータを取得するときは、メモリ消費にご注意ください。",

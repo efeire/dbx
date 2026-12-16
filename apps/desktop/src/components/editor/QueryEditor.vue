@@ -1684,7 +1684,7 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
     ? []
     : createQueryEditorExecutionShortcutBindings(
         shortcuts.executeAllSql,
-        () => requestExecuteAll(),
+        () => requestExecute({ forceExecuteAll: true, bypassPicker: true }),
         (currentView) => shouldBlockExecutionShortcut(undefined, currentView),
         () => !props.isExecuting,
       );

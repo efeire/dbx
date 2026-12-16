@@ -44,6 +44,7 @@ import type { SqlParameterDescriptor, SqlParameterSyntax } from "@/lib/sql/sqlPa
 import type { ConfigTab } from "@/components/connection/ConnectionDialog.vue";
 import type { DatabaseType } from "@/types/database";
 import type { PluginCenterFocus } from "@/lib/plugins/pluginCenterNavigation";
+import type { SqlExecutionSnapshot } from "@/lib/sql/sqlExecutionTarget";
 
 const props = defineProps<{
   showConnectionDialog: boolean;
@@ -59,6 +60,7 @@ const props = defineProps<{
   activeDatabaseType?: DatabaseType;
   showSqlParameterDialog: boolean;
   sqlParameterSourceSql: string;
+  sqlParameterExecutionScope?: SqlExecutionSnapshot["executionScope"];
   sqlParameterNames: SqlParameterDescriptor[];
   sqlParameterDatabaseType?: DatabaseType;
   sqlParameterEnabledSyntaxes?: SqlParameterSyntax[];
@@ -261,6 +263,7 @@ watch(
     v-if="showSqlParameterDialog"
     :open="showSqlParameterDialog"
     :sql="sqlParameterSourceSql"
+    :execution-scope="sqlParameterExecutionScope"
     :parameters="sqlParameterNames"
     :database-type="sqlParameterDatabaseType"
     :enabled-syntaxes="sqlParameterEnabledSyntaxes"

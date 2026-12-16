@@ -12120,7 +12120,7 @@ export default withEnglishFallback({
     tabGroupRowsDescription: "Si applica solo a una barra delle schede superiore o inferiore con raggruppamento attivo: i gruppi occupano una riga dedicata e le schede del gruppo selezionato compaiono nella riga successiva.",
     linuxFloatingFrame: "Effetto di trasparenza della finestra",
     linuxFloatingFrameDescription: "Abilita automaticamente i bordi trasparenti sui desktop supportati. Può essere disattivato se la finestra sfarfalla; ha effetto dopo l'applicazione e il riavvio di DBX. Le impostazioni delle variabili d'ambiente hanno la precedenza.",
-    shortcutExecuteAllSql: "Esegui tutto il SQL",
+    shortcutExecuteAllSql: "Esegui la selezione o tutto il codice SQL se non è selezionato nulla",
     showConnectionGroupPath: "Mostra il percorso completo del gruppo per le connessioni query",
     showConnectionGroupPathDescription: "Se attivato, il selettore di connessione nell'angolo in alto a destra della pagina query mostrerà il percorso completo del gruppo prima del nome della connessione; se disattivato, mostrerà solo il nome della connessione.",
     shortcutCommitTransaction: "Conferma transazione",
