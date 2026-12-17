@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { sqlDiagnosticsPolicy, sqlDiagnosticsModeForSwitch } from "@/lib/settings/sqlSemanticDiagnostics";
 import ToolbarSettingsList from "@/components/editor/ToolbarSettingsList.vue";
 import { TOOLBAR_SETTINGS_GROUPS, toolbarGroupOrder, replaceToolbarItemOrder, mergeToolbarItemOrder, type ToolbarSettingsGroup, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
 import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX, normalizeSidebarHoverDelay } from "@/lib/sidebar/sidebarHoverSettings";
@@ -152,7 +153,7 @@ import {
   MAX_COMPLETION_AUTO_ACTIVATION_DELAY_MS,
   MIN_COMPLETION_AUTO_ACTIVATION_DELAY_MS,
 } from "@/stores/settingsStore";
-import { EDITOR_FONT_FAMILY_CSS_VAR, EDITOR_FONT_SIZE_CSS_VAR, createRunStatementButtonDom, loadEditorTheme, editorFontTheme } from "@/lib/editor/editorThemes";
+import { EDITOR_FONT_FAMILY_CSS_VAR, EDITOR_FONT_SIZE_CSS_VAR, createRunStatementButtonDom, loadSqlEditorTheme, editorFontTheme } from "@/lib/editor/editorThemes";
 import { MAX_SQL_EDITOR_LINE_HEIGHT, MIN_SQL_EDITOR_LINE_HEIGHT, SQL_EDITOR_LINE_HEIGHT_CSS_VAR } from "@/lib/editor/sqlEditorLineHeight";
 import { orderAiConfigsForDisplay } from "@/lib/ai/aiConfigOrdering";
 import { isAiConnectionTestConfigCurrent } from "@/lib/ai/aiConnectionTest";
@@ -937,7 +938,7 @@ const editDoubleClickStringSelectionMode = ref<EditorSettings["doubleClickString
 const editAutoCloseBrackets = ref(settingsStore.editorSettings.autoCloseBrackets);
 const editRestoreSqlFromSourcePasteEnabled = ref(settingsStore.editorSettings.restoreSqlFromSourcePasteEnabled);
 const editSqlSemanticDiagnosticsMode = ref<SqlSemanticDiagnosticsMode>(settingsStore.editorSettings.sqlSemanticDiagnosticsMode);
-const editSqlSemanticDiagnosticsEnabled = ref(settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled);
+const editSqlDiagnostics = computed(() => sqlDiagnosticsPolicy(editSqlSemanticDiagnosticsMode.value));
 const editConfirmDangerousSqlExecution = ref(settingsStore.editorSettings.confirmDangerousSqlExecution);
 const editBlockDdlExecution = ref(settingsStore.editorSettings.confirmDangerousSqlExecution && settingsStore.editorSettings.blockDdlExecution);
 const editContinueOnErrorOnBatch = ref(settingsStore.editorSettings.continueOnErrorOnBatch);
@@ -2276,7 +2277,6 @@ function syncEditorSettingsDraftFromStore() {
   editAutoCloseBrackets.value = settingsStore.editorSettings.autoCloseBrackets;
   editRestoreSqlFromSourcePasteEnabled.value = settingsStore.editorSettings.restoreSqlFromSourcePasteEnabled;
   editSqlSemanticDiagnosticsMode.value = settingsStore.editorSettings.sqlSemanticDiagnosticsMode;
-  editSqlSemanticDiagnosticsEnabled.value = settingsStore.editorSettings.sqlSemanticDiagnosticsEnabled;
   editConfirmDangerousSqlExecution.value = settingsStore.editorSettings.confirmDangerousSqlExecution;
   editBlockDdlExecution.value = settingsStore.editorSettings.confirmDangerousSqlExecution && settingsStore.editorSettings.blockDdlExecution;
   editContinueOnErrorOnBatch.value = settingsStore.editorSettings.continueOnErrorOnBatch;
@@ -2688,9 +2688,6 @@ function applyEditorSettingsKeysToRefs(draft: EditorSettingsDraft, keys: readonl
     sqlVariableSyntaxOverrides: (value) => normalizeSqlVariableSyntaxOverrides(value as EditorSettings["sqlVariableSyntaxOverrides"]),
     backgroundImage: (value) => cloneBackgroundImageDraft(value as BackgroundImageSettings),
   });
-  if (keys.includes("sqlSemanticDiagnosticsMode")) {
-    editSqlSemanticDiagnosticsEnabled.value = editSqlSemanticDiagnosticsMode.value !== "disabled";
-  }
 }
 // Sync from store when dialog opens
 watch(
@@ -3210,7 +3207,6 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editAutoCloseBrackets.value = DEFAULT_EDITOR_SETTINGS.autoCloseBrackets;
     editRestoreSqlFromSourcePasteEnabled.value = DEFAULT_EDITOR_SETTINGS.restoreSqlFromSourcePasteEnabled;
     editSqlSemanticDiagnosticsMode.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsMode;
-    editSqlSemanticDiagnosticsEnabled.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsEnabled;
     editConfirmDangerousSqlExecution.value = DEFAULT_EDITOR_SETTINGS.confirmDangerousSqlExecution;
     editBlockDdlExecution.value = DEFAULT_EDITOR_SETTINGS.blockDdlExecution;
     editContinueOnErrorOnBatch.value = DEFAULT_EDITOR_SETTINGS.continueOnErrorOnBatch;
@@ -3454,7 +3450,6 @@ function resetAllDefaults() {
   editAutoCloseBrackets.value = DEFAULT_EDITOR_SETTINGS.autoCloseBrackets;
   editRestoreSqlFromSourcePasteEnabled.value = DEFAULT_EDITOR_SETTINGS.restoreSqlFromSourcePasteEnabled;
   editSqlSemanticDiagnosticsMode.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsMode;
-  editSqlSemanticDiagnosticsEnabled.value = DEFAULT_EDITOR_SETTINGS.sqlSemanticDiagnosticsEnabled;
   editConfirmDangerousSqlExecution.value = DEFAULT_EDITOR_SETTINGS.confirmDangerousSqlExecution;
   editBlockDdlExecution.value = DEFAULT_EDITOR_SETTINGS.blockDdlExecution;
   editConfirmUnsavedSqlClose.value = DEFAULT_EDITOR_SETTINGS.confirmUnsavedSqlClose;
@@ -3771,8 +3766,7 @@ function onTableHoverLookupModeChange(v: any) {
 }
 
 function onSqlSemanticDiagnosticsEnabledChange(value: boolean) {
-  editSqlSemanticDiagnosticsEnabled.value = value;
-  editSqlSemanticDiagnosticsMode.value = value ? "enabled" : "disabled";
+  editSqlSemanticDiagnosticsMode.value = sqlDiagnosticsModeForSwitch(value);
 }
 
 function onConfirmDangerousSqlExecutionChange(value: boolean) {
@@ -4771,8 +4765,13 @@ function importedDesktopKeysTouchDraft(desktop: Partial<TransferableDesktopSetti
   return false;
 }
 
-function clearDebugLogs() {
-  clearStoredDebugLogs();
+async function clearDebugLogs() {
+  try {
+    await clearStoredDebugLogs();
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), 5000);
+    return;
+  }
   debugLogCopied.value = false;
   debugLogDownloaded.value = false;
 }
@@ -8539,11 +8538,11 @@ let previewRunHighlightTimer: ReturnType<typeof setTimeout> | null = null;
 let buildPreviewRunGutterExtension: () => import("@codemirror/state").Extension = () => [];
 
 function currentPreviewSql(): string {
-  return editSqlSemanticDiagnosticsEnabled.value ? previewSqlWithSyntaxError : previewSqlNormal;
+  return editSqlDiagnostics.value.full ? previewSqlWithSyntaxError : previewSqlNormal;
 }
 
 function previewDiagnosticsForSql(sql: string): PreviewSqlDiagnostic[] {
-  if (!editSqlSemanticDiagnosticsEnabled.value) return [];
+  if (!editSqlDiagnostics.value.full) return [];
   const from = sql.indexOf("FOM");
   return from >= 0 ? [{ from, to: from + 3, message: "Syntax error: expected FROM" }] : [];
 }
@@ -8657,7 +8656,7 @@ watch(
     const currentPreviewStatementFrameComp = currentStatementFrameComp;
     const currentEditorViewModule = editorViewModule;
 
-    const themeExt = await loadEditorTheme(ss.theme, ss.appAppearance, ss.customColors, ss.appPalette);
+    const themeExt = await loadSqlEditorTheme(ss.theme, ss.appAppearance, ss.customColors, ss.appPalette);
     if (
       previewView.value !== currentPreviewView ||
       fontThemeComp !== currentFontThemeComp ||
@@ -8685,7 +8684,7 @@ watch(
 
 watch([editFontFamily, editFontSize, editSqlLineHeight], () => previewView.value?.requestMeasure(), { flush: "post" });
 
-watch(editSqlSemanticDiagnosticsEnabled, () => {
+watch(editSqlSemanticDiagnosticsMode, () => {
   updatePreviewSqlDiagnostics();
 });
 
@@ -8762,7 +8761,7 @@ watch(previewRef, async (el) => {
   previewSqlDiagnostics = previewDiagnosticsForSql(currentPreviewSql());
 
   const ss = previewSettings.value;
-  const themeExt = await loadEditorTheme(ss.theme, ss.appAppearance, ss.customColors, ss.appPalette);
+  const themeExt = await loadSqlEditorTheme(ss.theme, ss.appAppearance, ss.customColors, ss.appPalette);
   if (!previewInitialized || previewRef.value !== previewHost) return;
   const previewBasicSetup = (basicSetup as readonly import("@codemirror/state").Extension[]).slice(2);
   const diagnosticTheme = EditorView.baseTheme({
@@ -8936,7 +8935,7 @@ onUnmounted(() => {
               <div class="settings-editor-live-preview-surface rounded-md border max-w-full" :class="editTheme === 'vscode-light' || editTheme === 'duotone-light' || editTheme === 'xcode' ? 'border-border' : 'border-border/50'">
                 <div ref="previewRef" :style="{ minWidth: '100%', ...previewFontStyle }" />
               </div>
-              <p v-if="editSqlSemanticDiagnosticsEnabled" class="text-xs text-muted-foreground">
+              <p v-if="editSqlDiagnostics.full" class="text-xs text-muted-foreground">
                 {{ t("settings.previewSyntaxErrorHint") }}
               </p>
             </div>
@@ -9031,7 +9030,7 @@ onUnmounted(() => {
                     /></SettingsRow>
 
                     <SettingsRow data-settings-search-id="editor-diagnostics" :label="t('settings.sqlSemanticDiagnosticsEnabled')" :description="t('settings.sqlSemanticDiagnosticsEnabledDescription')" control-id="editor-sql-semantic-diagnostics"
-                      ><Switch id="editor-sql-semantic-diagnostics" :model-value="editSqlSemanticDiagnosticsEnabled" size="sm" @update:model-value="onSqlSemanticDiagnosticsEnabledChange"
+                      ><Switch id="editor-sql-semantic-diagnostics" :model-value="editSqlDiagnostics.active" size="sm" @update:model-value="onSqlSemanticDiagnosticsEnabledChange"
                     /></SettingsRow>
 
                     <SettingsRow data-settings-search-id="editor-table-ddl-hover-preview" :label="t('settings.showTableDdlHoverPreview')" :description="t('settings.showTableDdlHoverPreviewDescription')" control-id="editor-show-table-ddl-hover-preview"
