@@ -1444,7 +1444,7 @@ function executeSqlStatementFromGutter(currentView: EditorViewType, line: { from
   // selection elsewhere in the document must not hijack the click.
   const editorViewportRequestId = executionViewportOwnership.beginRequest();
   const { selectionOverlapsStatement } = locateCursorForGutterExecution(currentView, statementRange, settingsStore.editorSettings.locateCursorOnGutterExecute);
-  const executionSnapshot = selectionOverlapsStatement ? sqlExecutionSnapshotFromView(currentView, false) : sqlExecutionSnapshotForRange(currentView, statementRange);
+  const executionSnapshot = selectionOverlapsStatement ? sqlExecutionSnapshotFromView(currentView, false) : sqlExecutionSnapshotForRange(currentView, { ...statementRange, kind: "cursor" });
   emitExecutionRequest({ ...executionSnapshot, editorViewportRequestId });
   return true;
 }
@@ -1665,7 +1665,7 @@ function runKeymapExtension(codeMirrorKeymap: (typeof import("@codemirror/view")
     ? []
     : createQueryEditorExecutionShortcutBindings(
         shortcuts.executeAllSql,
-        () => requestExecuteAll(),
+        () => requestExecute({ forceExecuteAll: true, bypassPicker: true }),
         (currentView) => shouldBlockExecutionShortcut(undefined, currentView),
         () => !props.isExecuting,
       );

@@ -1290,17 +1290,26 @@ const hasExecutableSql = computed(() => /\S/.test(executableSql.value));
 
 async function resolveActiveExecutableSql(snapshot?: SqlExecutionSnapshot, executionTab?: QueryTab) {
   const tab = executionTab ?? activeTab.value;
-  if (!tab) return "";
+  if (!tab) return { sql: "" };
   const connection = connectionStore.getConfig(tab.connectionId) ?? activeConnection.value;
   const selection = tab.editorSelection;
   const fallbackSelectedSql = tab.id === activeTab.value?.id ? selectedSql.value : selection && selection.anchor !== selection.head ? tab.sql.slice(Math.min(selection.anchor, selection.head), Math.max(selection.anchor, selection.head)) : "";
-  return await resolveExecutableSqlWithBackend(snapshot?.fullSql ?? tab.sql, snapshot?.selectedSql ?? fallbackSelectedSql, {
-    mode: settingsStore.editorSettings.executeMode,
+  // Explain and multi-database runs can start without an editor snapshot.
+  // Capture their scope alongside the SQL before the cursor lookup awaits.
+  const mode = settingsStore.editorSettings.executeMode;
+  let executionScope = snapshot?.executionScope;
+  if (!snapshot) {
+    executionScope = mode === "current" ? "cursor" : "all";
+    if (/\S/.test(fallbackSelectedSql)) executionScope = "selection";
+  }
+  const sql = await resolveExecutableSqlWithBackend(snapshot?.fullSql ?? tab.sql, snapshot?.selectedSql ?? fallbackSelectedSql, {
+    mode,
     cursorPos: snapshot?.cursorPos ?? (tab.id === activeTab.value?.id ? cursorPos.value : (selection?.head ?? 0)),
     databaseType: connection?.db_type,
     syntaxDialect: snapshot?.syntaxDialect ?? (connection?.db_type === "jdbc" ? codeMirrorSqlDialectForConnection(connection) : undefined),
     mongoQueryLanguage: tab.mongoQueryLanguage,
   });
+  return { sql, executionScope };
 }
 
 const blockDangerousRedisCommands = computed({
@@ -1350,6 +1359,7 @@ const {
   onDangerConfirm,
   showSqlParameterDialog,
   sqlParameterSourceSql,
+  sqlParameterExecutionScope,
   sqlParameterNames,
   sqlParameterDatabaseType,
   sqlParameterEnabledSyntaxes,
@@ -5657,7 +5667,12 @@ async function handleKeydown(e: KeyboardEvent) {
   if (activeTab.value?.mode === "query" && isExecuteAllSqlShortcut(e, shortcuts) && e.target instanceof Element && e.target.closest("[data-query-editor-root]")) {
     e.preventDefault();
     e.stopPropagation();
-    if (!e.repeat && !activeTab.value.isExecuting && !contentAreaRef.value?.shouldBlockQueryEditorExecutionShortcut?.(e)) requestActiveEditorExecuteAll();
+    if (!e.repeat && !activeTab.value.isExecuting && !contentAreaRef.value?.shouldBlockQueryEditorExecutionShortcut?.(e)) {
+      const tabId = activeTab.value.id;
+      const selection = contentAreaRef.value?.captureQueryEditorExecutionSnapshot(tabId);
+      if (selection) runEditorExecution(tabId, selection);
+      else contentAreaRef.value?.requestQueryEditorExecuteAll(tabId);
+    }
     return;
   }
   if (activeTab.value?.mode === "query" && isExecuteSqlShortcut(e, shortcuts) && e.target instanceof Element && e.target.closest("[data-query-editor-root]")) {
@@ -6665,6 +6680,7 @@ onUnmounted(() => {
           :active-database-type="activeConnection?.db_type"
           :show-sql-parameter-dialog="showSqlParameterDialog"
           :sql-parameter-source-sql="sqlParameterSourceSql"
+          :sql-parameter-execution-scope="sqlParameterExecutionScope"
           :sql-parameter-names="sqlParameterNames"
           :sql-parameter-database-type="sqlParameterDatabaseType"
           :sql-parameter-enabled-syntaxes="sqlParameterEnabledSyntaxes"
