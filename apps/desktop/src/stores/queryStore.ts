@@ -36,6 +36,7 @@ import type {
   ObjectSource,
   ObjectSourceKind,
   PackageMemberFocus,
+  QueryEditorSelection,
   QueryResult,
   QueryResultSourceColumnRef,
   QueryTab,
@@ -3283,7 +3284,6 @@ export const useQueryStore = defineStore("query", () => {
       connectionId: t.connectionId,
       database: t.database,
       schema: t.schema,
-      sql: t.sql,
       editorViewport: t.editorViewport,
       editorSelection: t.editorSelection,
       editorBookmarks: t.editorBookmarks,
@@ -3349,23 +3349,23 @@ export const useQueryStore = defineStore("query", () => {
   );
 
   const storePersistGeneration = ++persistGeneration;
-  watch(
-    [_persistSnapshot, activeTabId, groups, focusedGroupId, orientation, sizes, persistedClosedQueryDrafts],
-    () => {
-      if (storePersistGeneration !== persistGeneration) return;
-      if (isTauriRuntime() && !isOpenTabsLoaded.value) return;
-      if (persistTimer) clearTimeout(persistTimer);
-      persistTimer = setTimeout(() => {
-        if (isDetachedWindow()) {
-          void flushDetachedTabPersistence(activeTabId.value ?? undefined).catch(() => {});
-        } else {
-          void saveWorkspaceTabs().catch(() => {});
-        }
-        persistTimer = null;
-      }, 300);
-    },
-    { flush: "post", deep: true },
-  );
+  function scheduleTabPersistence() {
+    if (storePersistGeneration !== persistGeneration) return;
+    if (isTauriRuntime() && !isOpenTabsLoaded.value) return;
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      if (isDetachedWindow()) {
+        void flushDetachedTabPersistence(activeTabId.value ?? undefined).catch(() => {});
+      } else {
+        void saveWorkspaceTabs().catch(() => {});
+      }
+      persistTimer = null;
+    }, 300);
+  }
+  // A text edit should only track the SQL strings. Traversing nested metadata
+  // for every open tab belongs to metadata changes, not to each keystroke.
+  watch(() => tabs.value.map((tab) => tab.sql), scheduleTabPersistence, { flush: "post" });
+  watch([_persistSnapshot, activeTabId, groups, focusedGroupId, orientation, sizes, persistedClosedQueryDrafts], scheduleTabPersistence, { flush: "post", deep: true });
 
   // Group invariants are maintained by the atomic store operations themselves
   // (registerOpenTab / activateTab / split / move / close); there is
@@ -7529,11 +7529,24 @@ export const useQueryStore = defineStore("query", () => {
     scheduleResultCacheTrim();
   }
 
-  function updateEditorSelection(id: string, selection: { anchor: number; head: number }) {
+  function sameEditorSelection(previous: QueryEditorSelection | undefined, selection: QueryEditorSelection) {
+    if (!previous || previous.anchor !== selection.anchor || previous.head !== selection.head) return false;
+    if (previous.automaticSearch !== selection.automaticSearch || previous.mainIndex !== selection.mainIndex) return false;
+    const previousRanges = previous.ranges;
+    const ranges = selection.ranges;
+    if (!previousRanges || !ranges) return previousRanges === ranges;
+    if (previousRanges.length !== ranges.length) return false;
+    return ranges.every(({ anchor, head }, index) => {
+      const range = previousRanges[index];
+      return range?.anchor === anchor && range.head === head;
+    });
+  }
+
+  function updateEditorSelection(id: string, selection: QueryEditorSelection) {
     const tab = tabs.value.find((t) => t.id === id);
     if (!tab) return;
     const previous = tab.editorSelection;
-    if (previous?.anchor === selection.anchor && previous.head === selection.head) return;
+    if (sameEditorSelection(previous, selection)) return;
     tab.editorSelection = selection;
     if (previous || selection.anchor !== 0 || selection.head !== 0) queueSavedSqlEditorPositionPersist(tab);
   }
@@ -7542,8 +7555,9 @@ export const useQueryStore = defineStore("query", () => {
     const tab = tabs.value.find((item) => item.id === id);
     if (!tab || tab.mode !== "query") return;
     if (!tab.savedSqlId && (tab.ddlViewer || tab.objectSource || tab.externalSqlPath)) return;
-    if (savedSqlFoldDocument(tab.sql) !== document) return;
     const previous = tab.editorFolds?.ranges ?? [];
+    if (!previous.length && !folds.length) return;
+    if (savedSqlFoldDocument(tab.sql) !== document) return;
     if (previous.length === folds.length && previous.every((range, index) => range.from === folds[index].from && range.to === folds[index].to)) return;
     tab.editorFolds = createSavedSqlEditorFoldSnapshot(document, folds);
     queueSavedSqlEditorPositionPersist(tab);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, type EditorSettings } from "@/stores/settingsStore";
+import { DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, normalizeEditorSettings, type EditorSettings } from "@/stores/settingsStore";
 import { EDITOR_SETTINGS_DRAFT_KEYS, editorSettingsDraftFromSettings, editorSettingsDraftPatchFromSettings } from "../editorSettingsDraft";
 import { DEFAULT_TOOLBAR_ITEM_ORDER, mergeToolbarItemOrder, type ToolbarItemKey } from "../toolbarCustomization";
 import { buildSettingsTransferFilename, collectTransferCategories, parseSettingsTransferFile, pickTransferableDesktopSettings, serializeSettingsTransfer, SETTINGS_TRANSFER_FORMAT_VERSION, transferCategoryForKey } from "../settingsTransfer";
@@ -24,6 +24,16 @@ function fileWithSections(sections: Record<string, unknown>): string {
 }
 
 describe("settingsTransfer", () => {
+  it("keeps pinned objects available for older settings and transfers an explicit opt-out", () => {
+    expect(normalizeEditorSettings({}).sidebarShowPinnedObjects).toBe(true);
+    const settings = normalizeEditorSettings({ sidebarShowPinnedObjects: false, sidebarShowGroupConnectionCounts: true });
+    const imported = parseSettingsTransferFile(serializeSettingsTransfer(settings));
+    expect(imported).toMatchObject({ ok: true, value: { editorSettings: { sidebarShowPinnedObjects: false, sidebarShowGroupConnectionCounts: true } } });
+    expect(transferCategoryForKey("sidebarShowPinnedObjects")).toBe("navigation");
+    expect(transferCategoryForKey("sidebarShowGroupConnectionCounts")).toBe("navigation");
+    expect(parseSettingsTransferFile(fileWith({ sidebarShowPinnedObjects: "false" })).ok).toBe(false);
+  });
+
   it("round-trips the compact completion opt-out and leaves it in place when an older file omits it", () => {
     const disabled = { ...DEFAULT_EDITOR_SETTINGS, compactSqlCompletionSources: false };
     const imported = parseSettingsTransferFile(serializeSettingsTransfer(disabled));
