@@ -13616,6 +13616,8 @@ export default withEnglishFallback({
     mcpToolSalesforceCurrentUser: "Salesforce текущий пользователь",
     mcpToolSalesforcePrepareWrite: "Подготовиться Salesforce пишите",
     mcpToolSalesforceApplyWrite: "Применение Salesforce пишите",
+    duplicateTabTitleModeNone: "Не различать",
+    duplicateTabTitleModeNoneDescription: "Не добавлять автоматически порядковый номер или суффикс с именем подключения, сохраняя исходный заголовок (вручную заданные пользовательские суффиксы всё равно будут отображаться).",
   },
   driverStore: {
     jreDirRemoveFailed: "Не удалось удалить старый каталог JRE: {path} (исходная ошибка: {error})",

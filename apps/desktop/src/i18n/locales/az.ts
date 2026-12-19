@@ -13890,6 +13890,8 @@ export default withEnglishFallback({
     supportInfoAiProviders: "SİM təminatçıları",
     feishuGroup: "Feishu qrupu",
     shortcutConvertSelectionToDelimited: "Seçimi məhdud siyahıya çevirin",
+    duplicateTabTitleModeNone: "Fərqləndirmə yoxdur",
+    duplicateTabTitleModeNoneDescription: "Avtomatik olaraq nömrə və ya bağlantı adı şəkilçisi əlavə etmir və orijinal başlığı saxlayır (əl ilə təyin edilmiş fərdi şəkilçilər yenə də göstərilir).",
   },
   driverStore: {
     jreDirRemoveFailed: "Köhnə JRE qovluğunu silmək mümkün olmadı: {path} (ilkin xəta: {error})",

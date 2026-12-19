@@ -13985,6 +13985,8 @@ export default withEnglishFallback({
     shortcutRecordKeys: "คีย์บันทึก",
     shortcutRecordKeysRecordingHint: "กดประกอบกุญแจเพื่อค้นหา (Esc เพื่อออก, Backspace เพื่อลบ) การรวมประกอบการที่ระบบอ้างไม่สามารถบันทึกได้ - ใส่มันเป็นข้อความแทน",
     shortcutRecordKeysWindowInactive: "DBX ไม่อยู่ในพื้นแรก: เปลี่ยนกลับไปที่ DBX แล้วกดการรวมกัน - ไม่งั้นแอพอื่นจะเอากุญแจก่อน",
+    duplicateTabTitleModeNone: "ไม่แยกแยะ",
+    duplicateTabTitleModeNoneDescription: "จะไม่เพิ่มหมายเลขลำดับหรือคำต่อท้ายชื่อการเชื่อมต่อโดยอัตโนมัติ และคงชื่อเดิมไว้ (คำต่อท้ายแบบกำหนดเองที่ตั้งไว้ด้วยตนเองจะยังคงแสดงอยู่)",
   },
   driverStore: {
     jreDirRemoveFailed: "ลบไดเรกทอรี JRE เก่าไม่สำเร็จ: {path} (ข้อผิดพลาดเดิม: {error})",

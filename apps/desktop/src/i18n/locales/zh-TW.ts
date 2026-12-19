@@ -11201,6 +11201,8 @@ export default withEnglishFallback({
     mcpUninstallConfirm: "確定要解除安裝 DBX MCP Server 嗎？解除安裝後，已配置的 MCP 客戶端將無法啟動它。",
     mcpUninstallFailed: "解除安裝失敗：{error}",
     mcpPiConfigPath: "先安裝 Pi MCP 轉接器外掛：pi install npm:pi-mcp-adapter。然後儲存到 ~/.pi/agent/mcp.json（全域）或 .mcp.json（專案），在 Pi 中執行 /mcp 確認、/reload 生效。",
+    duplicateTabTitleModeNone: "不區分",
+    duplicateTabTitleModeNoneDescription: "不自動新增序號或連線名稱後綴，保留原始標題（已手動設定的自訂後綴仍會顯示）。",
   },
   driverStore: {
     jreDirRemoveFailed: "無法刪除舊的 JRE 目錄：{path}（原始錯誤：{error}）",

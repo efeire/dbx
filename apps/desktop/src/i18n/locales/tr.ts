@@ -13882,6 +13882,8 @@ export default withEnglishFallback({
     feishuGroup: "Feishu Grubu",
     shortcutConvertNamingStyle: "Adlandırma biçimini değiştir",
     shortcutConvertSelectionToDelimited: "Seçimi sınırlı listeye dönüştür",
+    duplicateTabTitleModeNone: "Ayrım yok",
+    duplicateTabTitleModeNoneDescription: "Otomatik olarak sıra numarası veya bağlantı adı son eki eklemez; özgün başlığı korur (manuel olarak ayarlanmış özel son ekler yine de görüntülenir).",
   },
   driverStore: {
     jreDirRemoveFailed: "Eski JRE dizini kaldırılamadı: {path} (özgün hata: {error})",

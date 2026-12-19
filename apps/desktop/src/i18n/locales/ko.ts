@@ -12808,6 +12808,8 @@ export default withEnglishFallback({
     mcpPiConfigPath: "pi install npm:pi-mcp-adapter 명령으로 Pi MCP 어댑터 플러그인을 설치하세요. ~/.pi/agent/mcp.json(전역) 또는 .mcp.json(프로젝트)에 저장하고 Pi에서 /mcp로 확인한 후 /reload로 적용하세요.",
     mcpNativeManagementBoundary: "DBX 는 기본으로 독립된 네이티브 서버를 설치하고 관리합니다. 기존의 npm 설치는 백업으로 사용할 수 있으며 자동으로 제거되지 않습니다.",
     feishuGroup: "페이슈 그룹",
+    duplicateTabTitleModeNone: "구분 안 함",
+    duplicateTabTitleModeNoneDescription: "순번이나 연결 이름 접미사를 자동으로 추가하지 않고 원래 제목을 유지합니다(수동으로 설정한 사용자 지정 접미사는 계속 표시됩니다).",
   },
   driverStore: {
     jreDirRemoveFailed: "이전 JRE 디렉터리 제거 실패: {path} (원래 오류: {error})",

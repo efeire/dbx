@@ -12196,6 +12196,8 @@ export default withEnglishFallback({
     mcpPiConfigPath: "Installa il plugin Pi MCP con pi install npm:pi-mcp-adapter. Salva in ~/.pi/agent/mcp.json (globale) o .mcp.json (progetto). In Pi verifica con /mcp e applica con /reload.",
     mcpNativeManagementBoundary: "DBX installa e gestisce il server nativo standalone per impostazione predefinita.",
     feishuGroup: "Gruppo Feishu",
+    duplicateTabTitleModeNone: "Nessuna distinzione",
+    duplicateTabTitleModeNoneDescription: "Non aggiunge automaticamente un numero progressivo o un suffisso con il nome della connessione; mantiene il titolo originale (i suffissi personalizzati impostati manualmente continuano a essere visualizzati).",
   },
   driverStore: {
     jreDirRemoveFailed: "Impossibile rimuovere la vecchia directory JRE: {path} (errore originale: {error})",

@@ -13893,6 +13893,8 @@ export default withEnglishFallback({
     mcpSqlApprovalDeny: "Tolak",
     mcpToolQuery: "Jalankan kueri SQL hanya baca",
     shortcutConvertSelectionToDelimited: "Mengubah pilihan ke daftar terbatas",
+    duplicateTabTitleModeNone: "Tidak dibedakan",
+    duplicateTabTitleModeNoneDescription: "Tidak menambahkan nomor urut atau akhiran nama koneksi secara otomatis, mempertahankan judul asli (akhiran kustom yang sudah diatur secara manual tetap ditampilkan).",
   },
   driverStore: {
     jreDirRemoveFailed: "Gagal menghapus direktori JRE lama: {path} (galat asli: {error})",

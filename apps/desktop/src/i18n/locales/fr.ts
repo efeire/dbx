@@ -12933,6 +12933,8 @@ export default withEnglishFallback({
     mcpHttpPlaintextTokenWarning: "Ce modèle contient un jeton Bearer en clair. Préférez un fichier de configuration utilisateur ou excluez les fichiers du projet du suivi de version avec .gitignore.",
     mcpHttpPlaceholderTokenHint: "Ce déploiement ne fournit pas le jeton Bearer. Remplacez {placeholder} par le jeton du déploiement. Préférez un fichier de configuration utilisateur ou excluez les fichiers du projet du suivi de version avec .gitignore.",
     mcpToolSearchSchema: "Rechercher dans les métadonnées des schémas",
+    duplicateTabTitleModeNone: "Aucune distinction",
+    duplicateTabTitleModeNoneDescription: "Ne pas ajouter automatiquement de numéro d'ordre ni de suffixe de nom de connexion, et conserver le titre d'origine (les suffixes personnalisés définis manuellement restent affichés).",
   },
   driverStore: {
     jreDirRemoveFailed: "Échec de la suppression de l'ancien répertoire JRE : {path} (erreur d'origine : {error})",

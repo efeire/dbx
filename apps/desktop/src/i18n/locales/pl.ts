@@ -13924,6 +13924,8 @@ export default withEnglishFallback({
     mcpPolicyExceptionInherit: "Pozwolenia rodziców",
     mcpToolQuery: "Uruchom zapytanie SQL tylko do odczytu",
     shortcutConvertSelectionToDelimited: "Konwertuj wybiór do wybranej listy",
+    duplicateTabTitleModeNone: "Bez rozróżniania",
+    duplicateTabTitleModeNoneDescription: "Nie dodawaj automatycznie numeru porządkowego ani sufiksu nazwy połączenia; zachowaj oryginalny tytuł (ręcznie ustawione sufiksy niestandardowe nadal będą wyświetlane).",
   },
   driverStore: {
     jreDirRemoveFailed: "Nie udało się usunąć starego katalogu JRE: {path} (błąd: {error})",
