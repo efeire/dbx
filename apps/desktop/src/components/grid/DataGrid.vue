@@ -6831,7 +6831,7 @@ const displayRowModel = computed(() => {
 });
 
 const { displayRowCount, domRowIds, displayItemAt, domRowAt } = useDataGridRows(displayRowModel, rowItemFromDisplayRef);
-// Only full-result operations (e.g. saving/restoring selections) need this snapshot.
+// Only operations that enumerate the entire display need this snapshot.
 const displayRowRefs = computed(() => displayRowModel.value.slice());
 
 function inlineBulkEditPreviewItem(item: RowItem): RowItem {
@@ -6872,7 +6872,7 @@ function rowItemFromDisplayRef(ref: DisplayRowRef): RowItem {
 }
 
 function displayRowIndexById(rowId: number): number {
-  // Multi-row actions call getRowItem for each selected row; keep that lookup O(1).
+  // Multi-row actions use the model index instead of scanning displayed rows.
   return displayRowModel.value.indexOf(rowId);
 }
 
@@ -7445,8 +7445,12 @@ function selectionCaptureBase(): Omit<CaptureDataGridSelectionOptions, "selected
     rows: props.result.rows,
     primaryKeys: props.tableMeta?.primaryKeys ?? [],
     visibleColumnIndexes: visibleColumnIndexes.value,
-    displayItems: displayRowRefs.value,
+    displayItems: displayRowModel.value,
   };
+}
+
+function resolveSavedSelection(snapshot: PersistedDataGridSelection) {
+  return restoreDataGridSelection({ ...selectionCaptureBase(), snapshot });
 }
 
 function captureCurrentSelectionForRefresh(): PersistedDataGridSelection | null {
@@ -7485,16 +7489,7 @@ function restoreTransposeScopeAfterRefresh(snapshot: { selection: PersistedDataG
     transposeSelectedRowIds.value = null;
     return;
   }
-  const restored = snapshot.selection
-    ? restoreDataGridSelection({
-        snapshot: snapshot.selection,
-        columns: props.result.columns,
-        sourceColumns: props.sourceColumns,
-        rows: props.result.rows,
-        visibleColumnIndexes: visibleColumnIndexes.value,
-        displayItems: displayRowRefs.value,
-      })
-    : null;
+  const restored = snapshot.selection ? resolveSavedSelection(snapshot.selection) : null;
   // Missing records must not silently expand a restricted view to all records.
   transposeSelectedRowIds.value = new Set(restored?.kind === "rows" ? restored.rowIds : []);
 }
@@ -7555,14 +7550,7 @@ function restoreViewportAnchorAfterRefresh(anchor: { row?: PersistedDataGridSele
   if (showTranspose.value || displayRowCount.value === 0) return;
   let displayRowIndex = anchor.fallbackDisplayIndex;
   if (anchor.row) {
-    const restored = restoreDataGridSelection({
-      snapshot: anchor.row,
-      columns: props.result.columns,
-      sourceColumns: props.sourceColumns,
-      rows: props.result.rows,
-      visibleColumnIndexes: visibleColumnIndexes.value,
-      displayItems: displayRowRefs.value,
-    });
+    const restored = resolveSavedSelection(anchor.row);
     if (restored?.kind === "rows") displayRowIndex = restored.scrollRowIndex;
   }
   displayRowIndex = Math.max(0, Math.min(displayRowCount.value - 1, displayRowIndex));
@@ -7616,14 +7604,7 @@ function captureDetailsForRefresh() {
 
 function restoreDetailCellAfterRefresh(snapshot: PersistedDataGridSelection | undefined): { rowIndex: number; col: number } | null {
   if (!snapshot) return null;
-  const restored = restoreDataGridSelection({
-    snapshot,
-    columns: props.result.columns,
-    sourceColumns: props.sourceColumns,
-    rows: props.result.rows,
-    visibleColumnIndexes: visibleColumnIndexes.value,
-    displayItems: displayRowRefs.value,
-  });
+  const restored = resolveSavedSelection(snapshot);
   if (restored?.kind !== "range") return null;
   const columnIndex = visibleColumnIndexes.value[restored.focus.colIndex];
   return columnIndex === undefined ? null : { rowIndex: restored.focus.rowIndex, col: columnIndex };
@@ -7647,26 +7628,12 @@ function restoreDetailsAfterRefresh(details: NonNullable<typeof preservedDetails
   if (cellDialog) openCellDetailDialog(cellDialog.rowIndex, cellDialog.col);
 
   if (details.rowDialog) {
-    const restored = restoreDataGridSelection({
-      snapshot: details.rowDialog,
-      columns: props.result.columns,
-      sourceColumns: props.sourceColumns,
-      rows: props.result.rows,
-      visibleColumnIndexes: visibleColumnIndexes.value,
-      displayItems: displayRowRefs.value,
-    });
+    const restored = resolveSavedSelection(details.rowDialog);
     if (restored?.kind === "rows" && restored.rowIds[0] !== undefined) openRowDetailDialog(restored.rowIds[0]);
   }
 
   if (details.columnDialog) {
-    const restored = restoreDataGridSelection({
-      snapshot: details.columnDialog,
-      columns: props.result.columns,
-      sourceColumns: props.sourceColumns,
-      rows: props.result.rows,
-      visibleColumnIndexes: visibleColumnIndexes.value,
-      displayItems: displayRowRefs.value,
-    });
+    const restored = resolveSavedSelection(details.columnDialog);
     if (restored?.kind === "columns") {
       const columnIndex = visibleColumnIndexes.value[restored.columnIndexes[0] ?? -1];
       if (columnIndex !== undefined) openColumnDetailDialog(columnIndex);
@@ -7675,14 +7642,7 @@ function restoreDetailsAfterRefresh(details: NonNullable<typeof preservedDetails
 }
 
 function restoreSelectionAfterRefresh(snapshot: PersistedDataGridSelection) {
-  const restored = restoreDataGridSelection({
-    snapshot,
-    columns: props.result.columns,
-    sourceColumns: props.sourceColumns,
-    rows: props.result.rows,
-    visibleColumnIndexes: visibleColumnIndexes.value,
-    displayItems: displayRowRefs.value,
-  });
+  const restored = resolveSavedSelection(snapshot);
   if (!restored) return;
 
   if (restored.kind === "rows") {
@@ -7704,14 +7664,7 @@ function restoreSelectionAfterRefresh(snapshot: PersistedDataGridSelection) {
 }
 
 function restoreTransposeRecordAfterRefresh(snapshot: PersistedDataGridSelection) {
-  const restored = restoreDataGridSelection({
-    snapshot,
-    columns: props.result.columns,
-    sourceColumns: props.sourceColumns,
-    rows: props.result.rows,
-    visibleColumnIndexes: visibleColumnIndexes.value,
-    displayItems: displayRowRefs.value,
-  });
+  const restored = resolveSavedSelection(snapshot);
   if (restored?.kind !== "rows") return;
   transposeRowIndex.value = restored.scrollRowIndex;
   nextTick(() => scrollTransposeRecordIntoView(restored.scrollRowIndex));
