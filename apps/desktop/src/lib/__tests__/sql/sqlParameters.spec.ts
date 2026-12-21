@@ -385,6 +385,14 @@ describe("extractSqlParameters", () => {
     }
   });
 
+  it("separates compact Oracle ELSIF comparisons without editing pasted fields", () => {
+    const sql = "tag=elsif@flag=west; IF@flag=1 THEN NULL; eLsIf@flag=2 THEN NULL; END IF;";
+    const options = { databaseType: "oracle" } as const;
+    expect(extractSqlParameters("ELSIF@flag=2", options)).toEqual(["flag"]);
+    expect(substituteSqlParameters("ELSIF@flag=2", { flag: { kind: "raw", value: "3" } }, options)).toBe("ELSIF 3=2");
+    expect(substituteSqlParameters(sql, { flag: { kind: "number", value: "3" } }, options)).toBe("tag=elsif@flag=west; IF 3=1 THEN NULL; eLsIf 3=2 THEN NULL; END IF;");
+  });
+
   it("distinguishes compact control flow from keyword-like values in pasted fields", () => {
     const sql = "tag=key@flag=west;tag=if@flag=east;tag=where@flag=north";
     expect(extractSqlParameters(sql, { databaseType: "oracle" })).toEqual([]);

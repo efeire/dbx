@@ -4502,6 +4502,8 @@ async function exportDataLegacy(row: ObjectBrowserRow, format: "json") {
     const clientSessionId = useAgentCursor ? `table-export:${generateDatabaseExportId()}` : undefined;
     const result = await fetchTableDataForExport({
       databaseType: exportDatabaseType,
+      pageSize: settingsStore.editorSettings.exportBatchSize,
+      rowLimit: settingsStore.editorSettings.exportRowLimitEnabled ? settingsStore.editorSettings.exportRowLimit : null,
       identifierQuote: connectionStore.connectionIdentifierQuote?.(connectionId),
       schema,
       tableName: row.name,
@@ -4699,6 +4701,8 @@ async function exportTableData(
         const clientSessionId = useAgentCursor ? `table-export:${generateDatabaseExportId()}` : undefined;
         const result = await fetchTableDataForExport({
           databaseType,
+          pageSize: settings.exportBatchSize,
+          rowLimit: settings.exportRowLimitEnabled ? settings.exportRowLimit : null,
           identifierQuote,
           schema,
           tableName,

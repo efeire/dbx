@@ -291,7 +291,7 @@ export function substituteSqlParameters(sql: string, values: Record<string, SqlP
     // Embedded placeholders stay inside the surrounding SQL string, so their value
     // must be escaped as text instead of being wrapped in a second SQL literal.
     const literal = occurrence.replacement === "string-fragment" ? sqlParameterStringFragment(input) : occurrence.replacement === "quoted-string" ? sqlParameterQuotedString(input) : sqlParameterLiteral(input);
-    if (input.kind !== "raw" && needsAtComparisonSeparator(sql, occurrence, literal)) result += " ";
+    if ((input.kind !== "raw" || sql[occurrence.end] === "=") && needsAtComparisonSeparator(sql, occurrence, literal)) result += " ";
     result += literal;
     cursor = occurrence.end;
   }
@@ -1780,12 +1780,14 @@ function matchesVariableStatement(sql: string, start: number, keyword: string, s
   return sql[at] !== "@" || !isEmbeddedAtAssignment(sql, at, setTargetStarts);
 }
 
+const COMPACT_AT_COMPARISON = /^(?:if|elsif|while|where|and|or|not|on|having|when|then|else|case|return|select|by)$/i;
+
 // Replacing WHERE@id=1 with a number needs a token boundary (WHERE 2=1).
 // A quote, parenthesis or existing space already separates the tokens.
 function needsAtComparisonSeparator(sql: string, occurrence: ParameterOccurrence, literal: string): boolean {
   if (occurrence.syntax !== "sqlserver" || !PARAMETER_NAME_CHAR_RE.test(literal[0] ?? "") || !PARAMETER_NAME_CHAR_RE.test(sql[occurrence.start - 1] ?? "")) return false;
   if (sql[occurrence.end] === ".") return false;
-  return /^(?:if|while|where|and|or|not|on|having|when|then|else|case|return|select|by)$/i.test(previousKeyword(sql, occurrence.start));
+  return COMPACT_AT_COMPARISON.test(previousKeyword(sql, occurrence.start));
 }
 
 // Pasted fields can contain prefix@key=value. Keep compact SQL such as
@@ -1797,7 +1799,7 @@ function isEmbeddedAtAssignment(sql: string, at: number, setTargetStarts: Readon
   let start = at - 1;
   while (start > 0 && PARAMETER_NAME_CHAR_RE.test(sql[start - 1])) start -= 1;
   const prefix = sql.slice(start, at);
-  if (!isSqlKeyword(prefix) && !/^(?:if|while|declare|return|exec(?:ute)?)$/i.test(prefix)) return true;
+  if (!isSqlKeyword(prefix) && !COMPACT_AT_COMPARISON.test(prefix) && !/^(?:declare|exec(?:ute)?)$/i.test(prefix)) return true;
 
   // The whole field value may be a keyword, as in tag = if@region=west.
   let before = start;
