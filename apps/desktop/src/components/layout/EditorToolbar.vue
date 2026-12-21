@@ -12,6 +12,7 @@ import {
   Table2,
   AlignLeft,
   GitBranch,
+  DatabaseArrowUp,
   Save,
   FolderOpen,
   X,
@@ -61,6 +62,7 @@ import { productionContextForDatabase } from "@/lib/database/productionSafety";
 import { formatShortcutDisplay, formatShortcutTooltip } from "@/lib/editor/shortcutDisplay";
 import { resolveNextEditorToolbarTier, type EditorToolbarTier } from "@/lib/tabs/editorToolbarLayout";
 import { canSaveSqlTab } from "@/lib/tabs/sqlTabSaveTarget";
+import { exportSavedSqlFileContent } from "@/lib/savedSql/savedSqlExport";
 import { canSaveRoutineToDatabase } from "@/lib/table/routineDefinitionSave";
 import { resolveObjectSourceTabTarget } from "@/lib/table/objectSourceExport";
 import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAccess";
@@ -408,8 +410,30 @@ const explainAnalyzeTooltip = computed(() => {
 const canSaveSql = computed(() => canSaveSqlTab(props.activeTab));
 const canSavePrimary = computed(() => canSaveSql.value && !isReadOnlyObjectSourceDbSave.value && !objectSourceRefreshing.value);
 const canExportObjectSource = computed(() => isObjectSourceTab.value && !objectSourceRefreshing.value && hasSqlText.value);
+const routineSourceForExport = computed(() => {
+  const source = props.activeTab.objectSource;
+  return source && ["PROCEDURE", "FUNCTION", "PACKAGE", "PACKAGE_BODY"].includes(source.objectType) ? source : undefined;
+});
+watch(
+  () => !!routineSourceForExport.value,
+  () => void nextTick(scheduleToolbarMeasurement),
+);
+
+async function exportRoutineSource() {
+  const tab = props.activeTab;
+  const source = routineSourceForExport.value;
+  if (!source || tab.sourceLoad || !tab.sql.trim() || isObjectDependencySection(tab)) return;
+  const name = source.objectType === "PACKAGE_BODY" ? `${source.name}.body` : source.name;
+  try {
+    if ((await exportSavedSqlFileContent(tab.sql, name)) === "saved") toast(t("sqlLibrary.exported"), 2000);
+  } catch (error) {
+    toast(t("sqlLibrary.exportFailed", { message: error instanceof Error ? error.message : String(error) }), 5000);
+  }
+}
 const showSaveRoutineToDatabase = computed(() => canSaveRoutineToDatabase(props.activeTab, props.activeConnection));
-watch([showSaveRoutineToDatabase, isObjectSourceTab], () => void nextTick(scheduleToolbarMeasurement));
+const showPrimaryLabels = computed(() => settingsStore.editorSettings.toolbarItems.showPrimaryLabels);
+const databaseSaveButtonClass = computed(() => ["h-6 shrink-0 text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200", showPrimaryLabels.value ? "gap-1 px-2 text-xs" : "w-6 p-0"]);
+watch([showSaveRoutineToDatabase, isObjectSourceTab, showPrimaryLabels], () => void nextTick(scheduleToolbarMeasurement));
 const keywordCaseIsLower = computed(() => props.sqlKeywordCase === "lower");
 const keywordCaseToggleTooltip = computed(() => (keywordCaseIsLower.value ? t("toolbar.keywordCaseUpper") : t("toolbar.keywordCaseLower")));
 const wordWrapEnabled = computed(() => props.activeTab.forceWordWrap === true || settingsStore.editorSettings.wordWrap);
@@ -905,18 +929,22 @@ defineExpose({
         </TooltipTrigger>
         <TooltipContent>{{ t("toolbar.blockDangerousRedisCommands") }}</TooltipContent>
       </Tooltip>
-      <Button
-        v-if="showSaveRoutineToDatabase"
-        variant="ghost"
-        size="sm"
-        class="h-6 shrink-0 gap-1 px-2 text-xs text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200"
-        :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining"
-        :aria-label="t('toolbar.saveRoutineToDatabase')"
-        @click="emit('saveRoutineToDatabase', props.activeTab.id)"
-      >
-        <Save class="h-3.5 w-3.5" />
-        {{ t("toolbar.saveRoutineToDatabase") }}
-      </Button>
+      <Tooltip v-if="showSaveRoutineToDatabase">
+        <TooltipTrigger as-child>
+          <Button
+            variant="ghost"
+            :size="showPrimaryLabels ? 'sm' : 'icon'"
+            :class="databaseSaveButtonClass"
+            :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining"
+            :aria-label="t('toolbar.saveRoutineToDatabase')"
+            @click="emit('saveRoutineToDatabase', props.activeTab.id)"
+          >
+            <DatabaseArrowUp class="h-3.5 w-3.5" />
+            <span v-if="showPrimaryLabels">{{ t("toolbar.saveRoutineToDatabase") }}</span>
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{{ t("toolbar.saveRoutineToDatabase") }}</TooltipContent>
+      </Tooltip>
       <Tooltip v-if="!isObjectSourceTab">
         <TooltipTrigger as-child>
           <Button variant="ghost" size="icon" class="h-6 w-6 text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200" :disabled="!canSavePrimary" @click="emit('saveSql', props.activeTab.id)">
@@ -925,25 +953,26 @@ defineExpose({
         </TooltipTrigger>
         <TooltipContent>{{ saveTooltip }}</TooltipContent>
       </Tooltip>
+      <Tooltip v-if="routineSourceForExport">
+        <TooltipTrigger as-child>
+          <Button variant="ghost" size="icon" class="h-6 w-6" :disabled="!!activeTab.sourceLoad || !activeTab.sql.trim()" :aria-label="t('toolbar.saveRoutineToFile')" @click="exportRoutineSource">
+            <Download class="h-3.5 w-3.5" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{{ t("toolbar.saveRoutineToFile") }}</TooltipContent>
+      </Tooltip>
       <Tooltip v-if="isEditableObjectSourceTab">
         <TooltipTrigger as-child>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="h-6 shrink-0 gap-1 px-2 text-xs text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200"
-            data-test="object-source-save-db"
-            :aria-label="t('objects.writeToDatabase')"
-            :disabled="!canSavePrimary"
-            @click="emit('saveSql', props.activeTab.id)"
-          >
-            <Save class="h-3.5 w-3.5" />
-            {{ t("objects.writeToDatabase") }}
+          <Button variant="ghost" :size="showPrimaryLabels ? 'sm' : 'icon'" :class="databaseSaveButtonClass" data-test="object-source-save-db" :aria-label="t('objects.writeToDatabase')" :disabled="!canSavePrimary" @click="emit('saveSql', props.activeTab.id)">
+            <DatabaseArrowUp class="h-3.5 w-3.5" />
+            <span v-if="showPrimaryLabels">{{ t("objects.writeToDatabase") }}</span>
           </Button>
         </TooltipTrigger>
         <TooltipContent>{{ saveTooltip }}</TooltipContent>
       </Tooltip>
       <ObjectSourceSaveMenu
         v-if="isObjectSourceTab"
+        :icon-only="!showPrimaryLabels"
         :disabled="!canExportObjectSource"
         trigger-class="h-6 shrink-0 gap-1 px-2 text-xs text-sky-600 hover:bg-sky-500/10 hover:text-sky-700 dark:text-sky-300 dark:hover:text-sky-200"
         @save-local="emit('saveObjectSourceLocal', props.activeTab.id)"
@@ -1130,6 +1159,7 @@ defineExpose({
         <LightTooltip text="" :disabled="connectionPickerOpen || !activeConnectionDetailRows.length" side="bottom" :side-offset="6" :delay="250" :close-delay="80" surface="popover">
           <ConnectionTreeSelect
             ref="connectionPickerRef"
+            :disabled="!!activeTab.queryCreation"
             :model-value="activeConnectionValue"
             :connections="connectionStore.connections"
             :layout="connectionStore.sidebarLayout"
@@ -1167,6 +1197,7 @@ defineExpose({
       </div>
       <div v-if="showCatalogSelector" class="flex shrink-0 items-center gap-1">
         <SearchableSelect
+          :disabled="!!activeTab.queryCreation"
           object-kind="CATALOG"
           :model-value="activeCatalogValue"
           :options="activeCatalogNames"
@@ -1211,6 +1242,7 @@ defineExpose({
         <SearchableSelect
           object-kind="DATABASE"
           ref="databasePickerRef"
+          :disabled="!!activeTab.queryCreation"
           :model-value="activeDatabaseValue"
           :options="activeDatabaseOptions.length ? activeDatabaseOptions : activeDatabaseValue ? [activeDatabaseValue] : []"
           :placeholder="t('editor.selectDatabase')"
@@ -1273,6 +1305,7 @@ defineExpose({
         <SearchableSelect
           object-kind="SCHEMA"
           ref="schemaPickerRef"
+          :disabled="!!activeTab.queryCreation"
           :model-value="activeSchemaValue"
           :options="activeSchemaOptions.length ? activeSchemaOptions : activeSchemaValue ? [activeSchemaValue] : []"
           :placeholder="t('editor.selectSchema')"

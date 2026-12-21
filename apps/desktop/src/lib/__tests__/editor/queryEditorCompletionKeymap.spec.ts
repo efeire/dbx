@@ -84,8 +84,6 @@ function createHarness(options: {
   imeComposing?: (view: MockView) => boolean;
 }): TabHarness {
   const source = [
-    extractDeclaration(/const COMPLETION_REMOTE_LATENCY_BUDGET_MS = \d+;/, "remote completion latency budget"),
-    extractDeclaration(/const COMPLETION_DEBOUNCE_DELAY_MS = \d+;/, "completion debounce delay"),
     extractDeclaration(/const COMPLETION_TAB_RETRY_DELAY_MS = \d+;/, "completion retry delay"),
     extractDeclaration(/const COMPLETION_TAB_MAX_WAIT_MS = [^;]+;/, "completion wait timeout"),
     extractDeclaration(/const COMPLETION_ENTER_MAX_WAIT_MS = [^;]+;/, "completion Enter wait timeout"),
@@ -99,6 +97,7 @@ function createHarness(options: {
     extractFunction("tabKeyAcceptsCompletion"),
     extractFunction("handleTabWithoutAcceptingCompletion"),
     extractFunction("performNormalTab"),
+    "let manualSelection = null;",
     extractFunction("handleEnter"),
     extractFunction("clearPendingCompletionEnter"),
     extractFunction("insertNewlineWithoutCompletion"),
@@ -159,6 +158,7 @@ function createHarness(options: {
         sqlFormatter: { useTabs: false, tabWidth: 2 },
         shortcuts: { ...DEFAULT_SHORTCUT_SETTINGS, acceptCompletion: options.acceptCompletionShortcut ?? DEFAULT_SHORTCUT_SETTINGS.acceptCompletion },
         selectFirstCompletionOnOpen: options.selectFirstCompletionOnOpen ?? false,
+        completionEnterMode: "always",
         sqlServerSpaceConfirmsCompletion: options.sqlServerSpaceConfirmsCompletion ?? true,
       },
     },
@@ -209,7 +209,7 @@ describe("QueryEditor completion Tab keymap", () => {
     expect(harness.consumeSqlCompletionAutoStartSuppression()).toBe(false);
   });
 
-  it("accepts the selected completion on Enter only in first-option mode", () => {
+  it("accepts the selected completion on Enter in always mode", () => {
     const acceptCompletion = vi.fn(() => true);
     const closeCompletion = vi.fn(() => true);
     const insertNewlineKeepIndent = vi.fn(() => true);
@@ -286,12 +286,18 @@ describe("QueryEditor completion Tab keymap", () => {
   });
 
   it("keeps CodeMirror prefix filtering enabled for SQL completion results", () => {
-    const javascript = ts.transpileModule(extractFunction("buildCompletionResult"), {
+    const source = [extractFunction("isBatchColumnSelectionAction"), extractFunction("buildCompletionResult")].join("\n");
+    const javascript = ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 },
     }).outputText;
-    const buildCompletionResult = new Function("completionOptionForItem", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `${javascript}\nreturn buildCompletionResult;`)(() => ({ label: "created_at" }), filterExcludedCompletions, excludedCompletionLabelSet, {
-      editorSettings: { excludedCompletionItems: [] },
-    }) as (items: Array<{ label: string }>, from: number) => { filter?: boolean; options: Array<{ label: string }>; from: number } | null;
+    const buildCompletionResult = new Function("completionOptionForItem", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `const optionIdentities = new WeakMap();\n${javascript}\nreturn buildCompletionResult;`)(
+      () => ({ label: "created_at" }),
+      filterExcludedCompletions,
+      excludedCompletionLabelSet,
+      {
+        editorSettings: { excludedCompletionItems: [] },
+      },
+    ) as (items: Array<{ label: string }>, from: number) => { filter?: boolean; options: Array<{ label: string }>; from: number } | null;
 
     const result = buildCompletionResult([{ label: "created_at" }], 0);
 
@@ -304,7 +310,7 @@ describe("QueryEditor completion Tab keymap", () => {
     const javascript = ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 },
     }).outputText;
-    const buildCompletionResult = new Function("completionOptionForItem", "completionMatchRanges", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `${javascript}\nreturn buildCompletionResult;`)(
+    const buildCompletionResult = new Function("completionOptionForItem", "completionMatchRanges", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `const optionIdentities = new WeakMap();\n${javascript}\nreturn buildCompletionResult;`)(
       (item: { label: string }) => item,
       () => [],
       filterExcludedCompletions,
@@ -324,7 +330,7 @@ describe("QueryEditor completion Tab keymap", () => {
       compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 },
     }).outputText;
     const matchesIdentifierSearch = (text: string, prefix: string) => text.toLowerCase().includes(prefix.toLowerCase());
-    const buildCompletionResult = new Function("completionOptionForItem", "completionMatchRanges", "matchesIdentifierSearch", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `${javascript}\nreturn buildCompletionResult;`)(
+    const buildCompletionResult = new Function("completionOptionForItem", "completionMatchRanges", "matchesIdentifierSearch", "filterExcludedCompletions", "excludedCompletionLabelSet", "settingsStore", `const optionIdentities = new WeakMap();\n${javascript}\nreturn buildCompletionResult;`)(
       (item: { label: string }) => item,
       () => [],
       matchesIdentifierSearch,

@@ -2376,6 +2376,7 @@ pub fn run() {
         .manage(WindowOwnershipState::new())
         .manage(workspace_session::WorkspaceSessionState::default())
         .manage(commands::tab_drag_preview::TabDragPreviewState::default())
+        .manage(commands::table_export::TableExportTasks::default())
         .manage(commands::plugin_file::PluginFileState::new())
         .manage(commands::plugin_media::PluginMediaState::new())
         .manage(commands::plugin_storage::PluginUiStorageState::new())
@@ -2968,6 +2969,8 @@ pub fn run() {
             commands::connection::connection_identifier_quote,
             commands::connection::connection_database_info,
             commands::connection::save_connection_database_info,
+            commands::connection::capture_postgres_schema_rename_target,
+            commands::connection::save_postgres_schema_rename_preferences,
             commands::connection::unlock_connection_writes,
             commands::connection::lock_connection_writes,
             commands::connection::connection_write_unlock_state,
@@ -3053,6 +3056,13 @@ pub fn run() {
             commands::tab_runtime_cache::delete_tab_runtime_cache,
             commands::query::execute_query,
             commands::pl_debug::pl_debug_bootstrap,
+            commands::pl_debug::pl_routine_supports,
+            commands::pl_debug::pl_routine_inspect,
+            commands::pl_debug::pl_routine_execute,
+            commands::pl_debug::pl_routine_status,
+            commands::pl_debug::pl_routine_cancel,
+            commands::pl_debug::pl_routine_result_page,
+            commands::pl_debug::pl_routine_release_results,
             commands::pl_debug::pl_debug_inspect,
             commands::pl_debug::pl_debug_compile,
             commands::pl_debug::pl_debug_compile_status,
@@ -3063,6 +3073,7 @@ pub fn run() {
             commands::pl_debug::pl_debug_operation,
             commands::pl_debug::pl_debug_operate,
             commands::pl_debug::pl_debug_read,
+            commands::pl_debug::pl_debug_discard_results,
             commands::query::execute_conditional_update,
             commands::query::execute_multi,
             commands::query::cancel_query,

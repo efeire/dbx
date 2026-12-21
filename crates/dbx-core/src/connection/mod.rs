@@ -219,6 +219,7 @@ struct PoolPublicationSnapshot {
 struct MysqlClientSession {
     publication: PoolPublication,
     physical_connection_id: u32,
+    export_token: uuid::Uuid,
     database: String,
 }
 
@@ -473,6 +474,8 @@ pub enum TxnConnection {
 pub struct TransactionSession {
     /// Immutable interpretation from the pool that owns the pinned connection.
     pub mysql_data_charset: Option<db::mysql::MySqlDataCharset>,
+    /// Editor workspace that started a named routine transaction.
+    pub workspace_client_session_id: Option<String>,
     pub sqlserver: Option<crate::query::sqlserver_manual_transaction::SessionMetadata>,
     pub connection: Arc<Mutex<TxnConnection>>,
     pub pool_key: String,
@@ -614,6 +617,7 @@ pub struct AppState {
     pub host_observations: crate::observability::HostObservationBus,
     pub agent_manager: crate::agent_manager::AgentManager,
     pub pl_debug: Arc<crate::query::pl_debug::PlDebugRegistry>,
+    pub pl_routine: crate::query::pl_routine::PlRoutineRegistry,
     pub nacos_registry: crate::nacos::NacosAdminRegistry,
     desktop_process_identity_authentication: AtomicBool,
     duckdb_worker_process_isolation: AtomicBool,
@@ -664,6 +668,8 @@ pub struct AppState {
     /// connection's pools, so a reconnect re-discovers the server it reached.
     redis_scan_count_limits: Arc<RwLock<HashMap<String, usize>>>,
     pub(crate) redis_value_scan_jobs: crate::query::redis_ops::RedisValueScanJobs,
+    pub(crate) directory_metadata_sessions:
+        Arc<std::sync::Mutex<HashMap<String, Vec<crate::schema::IdleDirectoryMetadataSession>>>>,
     /// Backend-confirmed liveness losses plus resync requests (#4339). The keepalive task
     /// publishes here once a connection has no pools left; each shell relays it to its own
     /// frontend, so DBX core never needs a UI handle of its own.
@@ -1184,6 +1190,10 @@ impl Drop for PoolActivityTouch {
 }
 
 impl ClientSessionPoolCleanupGuard {
+    pub(crate) async fn pool_exists(&self) -> bool {
+        self.routing.connections.read().await.contains_key(&self.pool_key)
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -1625,7 +1635,7 @@ pub fn sqlserver_uses_legacy_driver(config: &ConnectionConfig) -> bool {
         .is_some_and(|profile| profile.eq_ignore_ascii_case(db::sqlserver::SQLSERVER_LEGACY_DRIVER_PROFILE))
 }
 
-fn metadata_pool_database<'a>(
+pub(crate) fn metadata_pool_database<'a>(
     config: Option<&ConnectionConfig>,
     database: Option<&'a str>,
     client_session_id: Option<&str>,
@@ -2380,6 +2390,7 @@ impl AppState {
                 app_version,
             ),
             pl_debug: Arc::new(crate::query::pl_debug::PlDebugRegistry::default()),
+            pl_routine: crate::query::pl_routine::PlRoutineRegistry::default(),
             nacos_registry: crate::nacos::NacosAdminRegistry::new(),
             desktop_process_identity_authentication: AtomicBool::new(false),
             duckdb_worker_process_isolation: AtomicBool::new(false),
@@ -2397,6 +2408,7 @@ impl AppState {
             metadata_gates: Arc::new(Mutex::new(HashMap::new())),
             redis_scan_count_limits: Arc::new(RwLock::new(HashMap::new())),
             redis_value_scan_jobs: Default::default(),
+            directory_metadata_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             // Bounded so a shell that stops draining cannot grow memory without bound. A
             // lagged receiver re-syncs from the read-only status check on its next use, so
             // dropping events here is safe.
@@ -2452,6 +2464,40 @@ impl AppState {
 
     pub fn salesforce_browser_opener(&self) -> Option<SfBrowserOpener> {
         self.salesforce_browser_opener.read().expect("Salesforce browser opener lock poisoned").clone()
+    }
+
+    pub(crate) fn schedule_directory_metadata_idle_cleanup(
+        &self,
+        key: String,
+        idle_token: uuid::Uuid,
+        lifecycle: CancellationToken,
+        timeout: Duration,
+    ) {
+        let sessions = self.directory_metadata_sessions.clone();
+        self.task_supervisor.spawn_once(
+            format!("oracle-directory-idle:{key}:{idle_token}"),
+            move |shutdown| async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(timeout) => {},
+                    _ = lifecycle.cancelled() => {},
+                    _ = shutdown.cancelled() => {},
+                }
+                let removed = {
+                    let mut idle = sessions.lock().unwrap_or_else(|error| error.into_inner());
+                    let removed = idle.get_mut(&key).and_then(|entries| {
+                        entries
+                            .iter()
+                            .position(|entry| entry.idle_token == idle_token)
+                            .map(|index| entries.remove(index))
+                    });
+                    if idle.get(&key).is_some_and(Vec::is_empty) {
+                        idle.remove(&key);
+                    }
+                    removed
+                };
+                drop(removed);
+            },
+        );
     }
 
     pub(crate) async fn acquire_metadata_permit(
@@ -6922,12 +6968,12 @@ impl AppState {
         self.mysql_preserved_transactions.read().await.contains(pool_key)
     }
 
-    pub(crate) async fn mysql_client_session_physical_id(
+    pub(crate) async fn mysql_client_session_identity(
         &self,
         pool_key: &str,
         pool: &db::mysql::MySqlPool,
         database: &str,
-    ) -> Option<u32> {
+    ) -> Option<(u32, uuid::Uuid)> {
         let snapshot = self.pool_publication_snapshot(pool_key).await?;
         if !matches!(&snapshot.pool, PoolKind::Mysql(current, _) if current.is_same_pool(pool)) {
             return None;
@@ -6935,7 +6981,7 @@ impl AppState {
         let sessions = self.mysql_client_sessions.read().await;
         let session = sessions.get(pool_key)?;
         (session.publication.is_same_pool(&snapshot.publication) && session.database == database)
-            .then_some(session.physical_connection_id)
+            .then_some((session.physical_connection_id, session.export_token))
     }
 
     pub(crate) async fn mysql_client_session_database_change(
@@ -6973,6 +7019,7 @@ impl AppState {
                     MysqlClientSession {
                         publication: snapshot.publication,
                         physical_connection_id,
+                        export_token: uuid::Uuid::new_v4(),
                         database: String::new(),
                     },
                 );
@@ -6993,6 +7040,7 @@ impl AppState {
                         MysqlClientSession {
                             publication: snapshot.publication,
                             physical_connection_id,
+                            export_token: uuid::Uuid::new_v4(),
                             database: String::new(),
                         },
                     );
@@ -7010,6 +7058,7 @@ impl AppState {
             MysqlClientSession {
                 publication: snapshot.publication,
                 physical_connection_id,
+                export_token: uuid::Uuid::new_v4(),
                 // A recycled physical connection starts with the pool's
                 // original database, which may predate the tab's latest USE.
                 // Record the requested database only after USE succeeds.
@@ -7659,6 +7708,59 @@ impl AppState {
             config.database_info = database_info;
         }
         Ok(())
+    }
+
+    pub async fn capture_postgres_schema_rename_target(
+        &self,
+        connection_id: &str,
+        endpoint: &crate::storage::PostgresSchemaRenameEndpoint,
+        owner: &str,
+        client_proof: Option<&str>,
+        url_may_be_masked: bool,
+    ) -> Result<Option<String>, String> {
+        let Some(runtime) = self.configs.read().await.get(connection_id).cloned() else {
+            return Ok(None);
+        };
+        let current = crate::storage::PostgresSchemaRenameEndpoint::from(&runtime);
+        if let Some(proof) = client_proof {
+            let same_direct_target = current.host == endpoint.host
+                && current.port == endpoint.port
+                && current.username == endpoint.username
+                && current.database == endpoint.database;
+            if !same_direct_target
+                || crate::storage::postgres_schema_rename_client_proof(&runtime, owner).as_deref() != Some(proof)
+            {
+                return Ok(None);
+            }
+        } else if &current != endpoint
+            || (url_may_be_masked
+                && endpoint.url_authority.is_none()
+                && runtime.connection_string.as_deref().is_some_and(|url| !url.trim().is_empty()))
+        {
+            return Ok(None);
+        }
+        let unlocked = self.write_unlock_windows.is_active(connection_id).await;
+        self.storage.capture_postgres_schema_rename_target(&runtime, owner, unlocked).await
+    }
+
+    pub async fn save_postgres_schema_rename_preferences(
+        &self,
+        update: crate::storage::PostgresSchemaRenamePreferenceUpdate,
+        owner: &str,
+    ) -> Result<Option<crate::storage::PostgresSchemaRenamePreferences>, String> {
+        let connection_id = update.connection_id.as_str();
+        let database = update.database.as_str();
+        let expected = update.expected.as_str();
+        let unlocked = self.write_unlock_windows.is_active(connection_id).await;
+        let preferences = self.storage.save_postgres_schema_rename_preferences(update.clone(), owner, unlocked).await?;
+        if let (Some(preferences), Some(runtime)) =
+            (preferences.as_ref(), self.configs.write().await.get_mut(connection_id))
+        {
+            if crate::storage::postgres_schema_rename_stamp(runtime, owner).as_deref() == Some(expected) {
+                preferences.apply_to_config(runtime, database);
+            }
+        }
+        Ok(preferences)
     }
 
     /// Reconcile a caller-provided MQTT `ConnectionConfig` against the persisted
@@ -9339,6 +9441,22 @@ fn normalize_rocketmq_runtime_credentials(config: &mut ConnectionConfig) {
     }
 }
 
+/// Canonical profile for identity comparisons only, never for driver dispatch.
+pub fn connection_config_identity_driver_profile(config: &ConnectionConfig) -> Option<&str> {
+    match (config.db_type, config.driver_profile.as_deref()) {
+        (DatabaseType::Oracle, Some("oracle")) | (DatabaseType::OceanbaseOracle, Some("oceanbase-oracle")) => None,
+        (_, profile) => profile,
+    }
+}
+
+/// Canonical Oracle mode for identity comparisons only, never for driver dispatch.
+pub fn connection_config_identity_oracle_mode(config: &ConnectionConfig) -> Option<&str> {
+    match (config.db_type, config.oracle_connection_type.as_deref()) {
+        (DatabaseType::Oracle, Some("service_name")) => None,
+        (_, mode) => mode,
+    }
+}
+
 fn strip_mqtt_saved_topics(config: &mut ConnectionConfig) {
     if config.db_type != DatabaseType::Mqtt {
         return;
@@ -9361,8 +9479,21 @@ pub fn connection_configs_pool_equivalent(a: &ConnectionConfig, b: &ConnectionCo
     let mut b = b.clone();
     normalize_rocketmq_runtime_credentials(&mut a);
     normalize_rocketmq_runtime_credentials(&mut b);
-    strip_mqtt_saved_topics(&mut a);
-    strip_mqtt_saved_topics(&mut b);
+    for config in [&mut a, &mut b] {
+        strip_mqtt_saved_topics(config);
+        config.color = None;
+        config.production_badge_scope = None;
+        config.show_system_schemas = false;
+        config.visible_schemas = None;
+        config.schema_visibility = None;
+        config.visible_databases = None;
+        config.visible_database_patterns = None;
+        config.driver_profile = connection_config_identity_driver_profile(config).map(str::to_owned);
+        config.oracle_connection_type = connection_config_identity_oracle_mode(config).map(str::to_owned);
+        if matches!(config.db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle) {
+            config.driver_label = None;
+        }
+    }
     // Sidebar paging is a presentation preference and cannot change an
     // established database session.
     a.sidebar_auto_load_all_tables = false;
@@ -9373,6 +9504,8 @@ pub fn connection_configs_pool_equivalent(a: &ConnectionConfig, b: &ConnectionCo
     b.show_native_jobs = None;
     a.show_user_admin = None;
     b.show_user_admin = None;
+    a.show_extensions = None;
+    b.show_extensions = None;
     // A default browser filter does not change the established Redis session.
     a.redis_key_filter = None;
     b.redis_key_filter = None;
@@ -9427,14 +9560,20 @@ pub fn connection_configs_session_credentials_compatible(a: &ConnectionConfig, b
         config.driver_label = None;
         config.default_schema = None;
         config.visible_databases = None;
+        config.visible_database_patterns = None;
         config.visible_schemas = None;
+        config.schema_visibility = None;
         config.show_system_schemas = false;
         config.sidebar_auto_load_all_tables = false;
         config.show_database_links = None;
         config.show_native_jobs = None;
         config.show_user_admin = None;
+        config.show_extensions = None;
         config.color = None;
         config.watermark = None;
+        config.production_badge_scope = None;
+        config.driver_profile = connection_config_identity_driver_profile(&config).map(str::to_owned);
+        config.oracle_connection_type = connection_config_identity_oracle_mode(&config).map(str::to_owned);
         config.docs_notes_path = None;
         config.connect_timeout_secs = 0;
         config.query_timeout_secs = 0;
@@ -9473,6 +9612,12 @@ pub fn connection_configs_session_credentials_compatible(a: &ConnectionConfig, b
     normalize(a.clone()) == normalize(b.clone())
 }
 
+pub(crate) fn uses_agent_metadata_sessions(config: &ConnectionConfig) -> bool {
+    database_capabilities::is_agent_type(&config.db_type)
+        || sqlserver_uses_legacy_driver(config)
+        || is_postgres_jdbc(config)
+}
+
 fn pool_key_for_session_role(
     config: Option<&ConnectionConfig>,
     base_pool_key: String,
@@ -9492,9 +9637,7 @@ fn pool_key_for_session_role(
     let pool_key = session_scoped_pool_key_for(config, base_pool_key, client_session_id);
     if session_role == AgentSessionRole::Metadata
         && config.is_some_and(|config| {
-            database_capabilities::is_agent_type(&config.db_type)
-                || sqlserver_uses_legacy_driver(config)
-                || is_postgres_jdbc(config)
+            uses_agent_metadata_sessions(config)
                 || (config.db_type == DatabaseType::Mysql
                     && db::mysql::mysql_catalog_dialect(config.db_type, config.driver_profile.as_deref()).is_none()
                     && normalize_client_session_id(client_session_id).is_some())
@@ -10279,10 +10422,12 @@ mod tests {
             visible_databases: None,
             visible_database_patterns: None,
             visible_schemas: None,
+            schema_visibility: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
             show_native_jobs: None,
+            show_extensions: None,
             show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
@@ -10393,6 +10538,25 @@ mod tests {
 
         assert!(connection_configs_pool_equivalent(&a, &b));
         assert!(connection_configs_pool_equivalent(&b, &a));
+    }
+
+    #[test]
+    fn connection_configs_pool_equivalent_ignores_navigation_visibility() {
+        let a = mysql_config(None);
+        let mut b = a.clone();
+        b.show_system_schemas = true;
+        b.visible_databases = Some(vec!["app".to_string()]);
+        b.visible_schemas = Some(std::collections::HashMap::from([("app".to_string(), vec!["public".to_string()])]));
+        b.visible_database_patterns = Some(vec!["app*".to_string()]);
+        b.schema_visibility = Some(dbx_types::models::connection::SchemaVisibility {
+            migrate_legacy: true,
+            databases: std::collections::HashMap::from([("app".to_string(), std::collections::HashMap::new())]),
+        });
+        assert!(connection_configs_pool_equivalent(&a, &b));
+        assert!(connection_configs_session_credentials_compatible(&a, &b));
+        b.host = "different-host".to_string();
+        assert!(!connection_configs_pool_equivalent(&a, &b));
+        assert!(!connection_configs_session_credentials_compatible(&a, &b));
     }
 
     #[test]
@@ -14064,6 +14228,7 @@ sleep 30
         state.connections.write().await.insert(key.into(), PoolKind::Mysql(pool.clone(), MysqlMode::Normal));
         assert!(state.mysql_client_session_database_change(key, &pool, 10, "first").await.unwrap());
         state.record_mysql_client_session_database(key, &pool, "first").await;
+        let first_identity = state.mysql_client_session_identity(key, &pool, "first").await.unwrap();
         assert!(!state.mysql_client_session_database_change(key, &pool, 10, "first").await.unwrap());
         // Adopting an existing pool changes its publication receipt, but keeps
         // the same physical session and must not lose its database context.
@@ -14071,11 +14236,14 @@ sleep 30
         assert!(!state.mysql_client_session_database_change(key, &pool, 10, "first").await.unwrap());
         assert!(state.mysql_client_session_database_change(key, &pool, 10, "second").await.unwrap());
         state.record_mysql_client_session_database(key, &pool, "second").await;
+        assert_eq!(state.mysql_client_session_identity(key, &pool, "second").await, Some(first_identity));
         assert!(!state.mysql_client_session_database_change(key, &pool, 10, "second").await.unwrap());
         // Without a preserved transaction, a recycled connection is adopted
         // silently: the caller re-issues USE and the query succeeds.
         assert!(state.mysql_client_session_database_change(key, &pool, 11, "second").await.unwrap());
         state.record_mysql_client_session_database(key, &pool, "second").await;
+        let recycled_identity = state.mysql_client_session_identity(key, &pool, "second").await.unwrap();
+        assert_ne!(recycled_identity.1, first_identity.1);
         state.mark_preserved_explicit_transaction(key).await;
         assert!(state
             .mysql_client_session_database_change(key, &pool, 12, "second")
@@ -14090,6 +14258,9 @@ sleep 30
         state.connections.write().await.insert(key.into(), PoolKind::Mysql(replacement.clone(), MysqlMode::Normal));
         assert!(state.mysql_client_session_database_change(key, &replacement, 11, "second").await.unwrap());
         state.record_mysql_client_session_database(key, &replacement, "second").await;
+        let replacement_identity = state.mysql_client_session_identity(key, &replacement, "second").await.unwrap();
+        assert_eq!(replacement_identity.0, recycled_identity.0);
+        assert_ne!(replacement_identity.1, recycled_identity.1);
         // With a preserved explicit transaction the outcome is genuinely
         // unrecoverable, so the replacement still fails closed.
         state.mark_preserved_explicit_transaction(key).await;
@@ -14571,6 +14742,7 @@ sleep 30
             visible_databases: None,
             visible_database_patterns: None,
             visible_schemas: None,
+            schema_visibility: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
@@ -14625,6 +14797,7 @@ sleep 30
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
             show_native_jobs: None,
+            show_extensions: None,
             show_user_admin: None,
             database_info: None,
         }

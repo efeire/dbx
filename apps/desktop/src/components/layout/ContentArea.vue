@@ -77,9 +77,11 @@ import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomC
 import { Switch } from "@/components/ui/switch";
 import LightTooltip from "@/components/ui/LightTooltip.vue";
 import HelpTooltip from "@/components/ui/tooltip/HelpTooltip.vue";
+import { oracleDeclarationDiagnosticOffset } from "@/lib/table/routineSourceDiagnosticOffset";
 import ColumnInfoPanel from "@/components/editor/ColumnInfoPanel.vue";
 import QueryLoadingState from "@/components/common/QueryLoadingState.vue";
 const PlDebugPanel = defineAsyncComponent(() => import("@/components/debug/PlDebugPanel.vue"));
+const RoutineExecutionPanel = defineAsyncComponent(() => import("@/components/objects/RoutineExecutionPanel.vue"));
 import QueryErrorActions from "@/components/common/QueryErrorActions.vue";
 import QueryMessagesView from "@/components/layout/QueryMessagesView.vue";
 import QueryResultToolbarActions from "@/components/layout/QueryResultToolbarActions.vue";
@@ -406,7 +408,7 @@ const columnInfoError = ref<string | undefined>(undefined);
 const dataGridRef = ref<DataGridHandle>();
 const queryEditorRef = ref<InstanceType<typeof QueryEditor>>();
 const elasticsearchJsonResponsePanelRef = ref<ElasticsearchJsonResponsePanelHandle>();
-const tableStructureEditorRef = ref<{ applyChanges: () => Promise<boolean>; focusSearch: () => boolean }>();
+const tableStructureEditorRef = ref<{ applyChanges: () => Promise<boolean>; focusSearch: () => boolean; saving: boolean }>();
 const standaloneResultToolbarRef = ref<HTMLElement | null>(null);
 const resultToolbarRef = ref<HTMLElement | null>(null);
 const standaloneResultToolbarWidth = ref(0);
@@ -513,9 +515,30 @@ const packageProcedureContext = computed(() => {
 const packageProcedureTarget = shallowRef<OraclePackageProcedureTarget & { catalog?: string; databaseType: "oracle" | "oceanbase-oracle" }>();
 const packageProcedureOpen = ref(false);
 
-function openPackageProcedure(member: OraclePackageMemberEntry) {
+let packageRoutineOpen: object | undefined;
+async function openPackageProcedure(member: OraclePackageMemberEntry) {
   const context = packageProcedureContext.value;
-  if (!context || member.isFunction || queryStore.isTabDirty(props.activeTab)) return;
+  if (!context || queryStore.isTabDirty(props.activeTab)) return;
+  const opening = {};
+  packageRoutineOpen = opening;
+  const current = () => packageRoutineOpen === opening && packageProcedureContext.value === context && !queryStore.isTabDirty(props.activeTab);
+  if (props.activeConnection?.driver_profile?.trim().toLowerCase() !== "oci") {
+    try {
+      const supported = await api.plRoutineSupports(context.connectionId, context.database);
+      if (!current()) return;
+      if (supported) {
+        queryStore.openRoutineExecution({ connectionId: context.connectionId, database: context.database, schema: context.schema, objectName: member.databaseName, packageName: context.packageName, objectType: member.isFunction ? "FUNCTION" : "PROCEDURE" });
+        return;
+      }
+    } catch (error) {
+      if (current()) toast(String(error), 5000);
+      return;
+    }
+  }
+  if (member.isFunction) {
+    toast(t("routineExecution.signatureUnavailable"), 5000);
+    return;
+  }
   packageProcedureTarget.value = { ...context, member };
   packageProcedureOpen.value = true;
 }
@@ -1474,10 +1497,19 @@ const objectSourceCompileErrors = computed(() => {
   const reported = props.activeTab.objectSourceCompileErrors;
   const source = props.activeTab.objectSource;
   if (!reported || !source || reported.name !== source.name || reported.objectType !== source.objectType) return null;
+  if (reported.editorRevision !== undefined && reported.editorRevision !== (props.activeTab.objectSourceEditorRevision ?? 0)) return null;
   return reported;
 });
-function revealCompileError(position: { line: number; column: number }) {
-  queryStore.revealEditorPosition(props.activeTab.id, position);
+function revealCompileError(position: { line: number; column: number; text?: string }) {
+  const tab = props.activeTab;
+  if (effectiveDatabaseTypeForConnection(props.activeConnection) === "oceanbase-oracle" && objectSourceCompileErrors.value?.editorRevision !== undefined) {
+    const offset = oracleDeclarationDiagnosticOffset(tab.sql, { line: position.line, position: position.column }, position.text ?? "");
+    if (offset === null) return;
+    const lines = tab.sql.slice(0, offset).split("\n");
+    queryStore.revealEditorPosition(tab.id, { line: lines.length, column: (lines[lines.length - 1]?.length ?? 0) + 1 });
+    return;
+  }
+  queryStore.revealEditorPosition(tab.id, position);
 }
 const objectSourceSaveLabel = computed(() => {
   const stage = props.activeTab.objectSourceSave?.stage;
@@ -2540,6 +2572,18 @@ defineExpose({
     </div>
     <!-- Query mode: editor + results -->
     <template v-if="activeTab.mode === 'query'">
+      <div v-if="activeTab.queryCreation" class="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+        <select
+          class="h-8 min-w-0 max-w-full rounded border bg-background px-2 text-sm"
+          :aria-label="t('common.database') + ' / Schema'"
+          :value="activeTab.queryCreation.selected ?? ''"
+          :disabled="activeTab.queryCreation.selected !== undefined || activeTab.isExecuting || activeTab.isExplaining || !!activeTab.txnSessionId || activeTab.autoCommitOpenTransaction"
+          @change="queryStore.selectObjectTemplateTarget(activeTab.id, Number(($event.target as HTMLSelectElement).value))"
+        >
+          <option value="" disabled>—</option>
+          <option v-for="(target, index) in activeTab.queryCreation.targets" :key="index" :value="index">{{ [target.catalog, target.database, target.schema].filter((part, index, parts) => part && (index === 0 || part !== parts[index - 1])).join(" · ") }}</option>
+        </select>
+      </div>
       <Splitpanes horizontal class="query-output-splitpanes flex-1 min-h-0 overflow-hidden" @resize="onResultsSplitResize" @resized="onResultsResized">
         <Pane v-if="!resultOnly" class="min-h-0" :size="editorPaneSize" :min-size="resultsPaneOpen ? 15 : 100">
           <div class="h-full flex flex-col relative">
@@ -2635,7 +2679,15 @@ defineExpose({
                 </Button>
               </div>
               <div v-else :class="showPackageMembers ? 'flex min-h-0 min-w-0 flex-1' : 'contents'">
-                <OraclePackageMembers v-if="showPackageMembers" :key="activeTab.id" :source="activeTab.sql" :can-execute-procedure="!!packageProcedureContext && !queryStore.isTabDirty(activeTab)" @navigate="queryEditorRef?.focusPackageMember($event)" @execute-procedure="openPackageProcedure" />
+                <OraclePackageMembers
+                  v-if="showPackageMembers"
+                  :key="activeTab.id"
+                  :source="activeTab.sql"
+                  :can-execute-procedure="!!packageProcedureContext && !queryStore.isTabDirty(activeTab)"
+                  @navigate="queryEditorRef?.focusPackageMember($event)"
+                  :can-execute-function="!!packageProcedureContext && !queryStore.isTabDirty(activeTab) && props.activeConnection?.driver_profile?.trim().toLowerCase() !== 'oci'"
+                  @execute-procedure="openPackageProcedure"
+                />
                 <ProcedureExecutionDialog
                   v-if="packageProcedureTarget"
                   v-model:open="packageProcedureOpen"
@@ -2649,6 +2701,9 @@ defineExpose({
                   @execute="openPackageProcedureSql($event, true)"
                 />
                 <QueryEditor
+                  :txn-session-id="activeTab.txnSessionId"
+                  :auto-commit="activeTab.autoCommit"
+                  :is-cancelling="activeTab.isCancelling"
                   ref="queryEditorRef"
                   class="relative z-0 flex-1"
                   :class="{ 'min-w-0': showPackageMembers }"
@@ -4383,8 +4438,21 @@ defineExpose({
 
     <!-- Structure mode: table structure editor -->
     <template v-else-if="activeTab.mode === 'structure'">
-      <div class="flex-1 min-h-0">
+      <div class="flex flex-1 min-h-0 flex-col">
+        <div v-if="activeTab.structureCreationTargets && !activeTab.structureTableName" class="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+          <select
+            class="h-8 min-w-0 max-w-full rounded border bg-background px-2 text-sm"
+            :aria-label="t('common.database') + ' / Schema'"
+            :value="activeTab.structureCreationTargetIndex ?? ''"
+            :disabled="tableStructureEditorRef?.saving"
+            @change="!tableStructureEditorRef?.saving && queryStore.selectTableCreationTarget(activeTab.id, Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option value="" disabled>—</option>
+            <option v-for="(target, index) in activeTab.structureCreationTargets" :key="index" :value="index">{{ [target.catalog, target.database, target.schema].filter((part, index, parts) => part && (index === 0 || part !== parts[index - 1])).join(" · ") }}</option>
+          </select>
+        </div>
         <TableStructureEditor
+          v-if="!activeTab.structureCreationTargets || activeTab.structureCreationTargetIndex !== undefined"
           ref="tableStructureEditorRef"
           :key="`${activeTab.id}-${activeTab.structureTableName || 'new'}`"
           :connection-id="activeTab.connectionId"
@@ -4410,6 +4478,10 @@ defineExpose({
 
     <template v-else-if="activeTab.mode === 'pl-debug'">
       <PlDebugPanel :key="activeTab.id" class="min-h-0 flex-1" />
+    </template>
+
+    <template v-else-if="activeTab.mode === 'pl-routine' && activeTab.routineExecutionTarget">
+      <RoutineExecutionPanel :key="activeTab.id" :tab-id="activeTab.id" :target="activeTab.routineExecutionTarget" />
     </template>
 
     <template v-else-if="activeTab.mode === 'users' && activeConnection">
@@ -4468,7 +4540,18 @@ defineExpose({
       <DamengJobAdmin :key="activeTab.id" :connection="activeConnection" :initial-selection="activeTab.nativeJobAdmin" />
     </template>
     <template v-else-if="activeTab.mode === 'database-jobs' && activeConnection">
-      <DatabaseJobAdmin :key="activeTab.id" :connection="activeConnection" :initial-selection="activeTab.nativeJobAdmin" />
+      <DatabaseJobAdmin
+        :key="activeTab.id"
+        :connection="activeConnection"
+        :creation-targets="activeTab.nativeJobCreationTargets"
+        :initial-selection="activeTab.nativeJobAdmin"
+        :page-scope="activeTab.nativeJobPage"
+        :database="activeTab.database"
+        :workspace="queryStore.nativeJobWorkspaceForTab(activeTab.id)"
+        :create-request="activeTab.nativeJobCreateRequest"
+        @update:selection="activeTab.nativeJobAdmin = $event"
+        @create-request-consumed="activeTab.nativeJobCreateRequest = undefined"
+      />
     </template>
 
     <template v-else-if="activeTab.mode === 'dameng-users' && activeConnection">
