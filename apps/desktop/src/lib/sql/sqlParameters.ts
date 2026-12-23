@@ -197,17 +197,22 @@ export function extractSqlParameters(sql: string, options?: SqlParameterOptions)
   return extractSqlParameterDescriptors(sql, options).map((descriptor) => descriptor.key);
 }
 
+function hasMyBatisParameter(occurrences: ParameterOccurrence[]): boolean {
+  return occurrences.some((occurrence) => occurrence.syntax === "mybatis");
+}
+
 /** Analyze client-side scalar parameters as values, keeping source offsets intact. */
 export function maskSqlParametersForAnalysis(sql: string, options?: SqlParameterOptions): string {
   let from = 0;
   const parts: string[] = [];
-  for (const range of sqlParameterAnalysisRanges(sql, options)) {
-    parts.push(sql.slice(from, range.from), "0", sql.slice(range.from + 1, range.to).replace(/[^\r\n]/g, " "));
-    from = range.to;
+  const occurrences = findSqlParameterOccurrences(sql, options);
+  for (const { start, end, replacement } of occurrences) {
+    if (replacement) continue;
+    parts.push(sql.slice(from, start), "0", sql.slice(start + 1, end).replace(/[^\r\n]/g, " "));
+    from = end;
   }
-  if (!from) return sql;
-  parts.push(sql.slice(from));
-  return parts.join("");
+  const masked = from ? parts.join("") + sql.slice(from) : sql;
+  return hasMyBatisParameter(occurrences) ? normalizeXmlComparisonsForAnalysis(masked, options?.databaseType) : masked;
 }
 
 export function sqlParameterAnalysisRanges(sql: string, options?: SqlParameterOptions): Array<{ from: number; to: number }> {
@@ -264,7 +269,7 @@ export function hasQuotedBracedSqlParameters(sql: string, options?: SqlParameter
 export function substituteSqlParameters(sql: string, values: Record<string, SqlParameterInput>, options?: SqlParameterOptions): string {
   const occurrences = findSqlParameterOccurrences(sql, options);
   if (!occurrences.length) return sql;
-  const decodeMyBatisEntities = occurrences.some((occurrence) => occurrence.syntax === "mybatis");
+  const decodeMyBatisEntities = hasMyBatisParameter(occurrences);
 
   let result = "";
   let cursor = 0;
@@ -374,7 +379,17 @@ function unquoteListValue(value: string): string {
   }
 }
 
-function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: DatabaseType): string {
+/** Normalize only the analysis copy. Keep all subsequent UTF-16 offsets intact. */
+export function normalizeXmlComparisonsForAnalysis(sql: string, databaseType?: DatabaseType): string {
+  if (!sql.includes("&lt;") && !sql.includes("&gt;")) return sql;
+  return decodeMyBatisXmlComparisonEntities(sql, databaseType, true);
+}
+
+function xmlComparisonAt(sql: string, offset: number): string {
+  return sql.startsWith("&lt;", offset) ? "<" : sql.startsWith("&gt;", offset) ? ">" : "";
+}
+
+function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: DatabaseType, preserveOffsets = false): string {
   let result = "";
   let cursor = 0;
   let i = 0;
@@ -412,10 +427,24 @@ function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: Database
       }
     }
 
-    const replacement = sql.startsWith("&lt;", i) ? "<" : sql.startsWith("&gt;", i) ? ">" : "";
-    if (replacement) {
-      result += sql.slice(cursor, i) + replacement;
+    let operator = xmlComparisonAt(sql, i);
+    if (operator) {
+      const start = i;
       i += 4;
+      if (preserveOffsets) {
+        // Pad after the complete operator so <=, <>, and <=> stay contiguous.
+        while (i < sql.length) {
+          const nextEntity = xmlComparisonAt(sql, i);
+          if (nextEntity) {
+            operator += nextEntity;
+            i += 4;
+          } else if (sql[i] === "=" || sql[i] === "<" || sql[i] === ">") {
+            operator += sql[i++];
+          } else break;
+        }
+        operator = operator.padEnd(i - start);
+      }
+      result += sql.slice(cursor, start) + operator;
       cursor = i;
       continue;
     }
@@ -1888,6 +1917,17 @@ function tryReadQuotedBracedPlaceholder(sql: string, start: number, quote: "'" |
   };
 }
 
+// DATE/TIMESTAMP literals attach their keyword to the quote (`date'2026-01-01'`,
+// `timestamp'...'`), unlike character-set introducers (`_utf8mb4'...'`) that the
+// prefix check keeps intact. Parameters inside them fill the literal as usual.
+function isDateTimeLiteralIntroducer(sql: string, quoteStart: number): boolean {
+  let wordStart = quoteStart;
+  while (wordStart > 0 && PARAMETER_NAME_CHAR_RE.test(sql[wordStart - 1] ?? "")) wordStart -= 1;
+  if (wordStart === quoteStart) return false;
+  const introducer = sql.slice(wordStart, quoteStart).toLowerCase();
+  return introducer === "date" || introducer === "time" || introducer === "timestamp" || introducer === "interval";
+}
+
 function tryReadQuotedSubstitutionPlaceholder(sql: string, start: number, databaseType?: DatabaseType): ParameterOccurrence | null {
   if (sql[start] !== "'") return null;
   if (hasSqlStringLiteralPrefix(sql, start)) return null;
@@ -2012,6 +2052,10 @@ function hasSqlStringLiteralPrefix(sql: string, quoteStart: number): boolean {
   if (quoteStart >= 2 && sql[quoteStart - 1] === "&" && (sql[quoteStart - 2] === "U" || sql[quoteStart - 2] === "u") && !PARAMETER_NAME_CHAR_RE.test(sql[quoteStart - 3] ?? "")) {
     return true;
   }
+
+  // DATE/TIME/TIMESTAMP/INTERVAL literals are keywords attached to the quote
+  // (`date'...'`), not introducers: parameters in them keep their quoted form.
+  if (isDateTimeLiteralIntroducer(sql, quoteStart)) return false;
 
   // SQL dialects attach word-like introducers directly to the quote. Reject the
   // whole category so typed replacement cannot leave invalid prefixes such as
