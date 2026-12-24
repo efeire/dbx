@@ -2345,6 +2345,7 @@ export interface SqlUnknownQualifier {
 export interface SqlReferenceScope {
   id: number;
   parent_id?: number | null;
+  direct_table_sources_only?: boolean;
 }
 
 export interface SqlReferenceAnalysis {
