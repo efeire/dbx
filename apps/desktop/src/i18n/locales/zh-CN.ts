@@ -1,3 +1,4 @@
+import { redisTransferZhCN as redisTransfer } from "./redisTransfer";
 import { routineExecutionMessages } from "./routineExecution";
 import { menuCustomizationZhCN as menuCustomization } from "./menuCustomizationMessages";
 import { postgresSequenceZhCN as postgresSequence } from "./postgresSequence";
@@ -719,6 +720,7 @@ export default withEnglishFallback({
     },
   },
   redisGrouping,
+  redisTransfer,
   customType: {
     kinds: {
       base: "基础类型",
@@ -13043,6 +13045,7 @@ export default withEnglishFallback({
     supportInfoRuntimeWeb: "Web 端",
     supportInfoOperatingSystem: "操作系统",
     supportInfoArchitecture: "系统架构",
+    supportInfoDesktopEnvironment: "桌面环境",
     supportInfoUserAgent: "User-Agent",
     supportInfoDatabaseTypes: "数据库类型",
     supportInfoLocalDriverVersions: "本地驱动版本",

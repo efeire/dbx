@@ -1,3 +1,4 @@
+import { redisTransferEn as redisTransfer } from "./redisTransfer";
 import { routineExecutionMessages } from "./routineExecution";
 import { menuCustomizationEn as menuCustomization } from "./menuCustomizationMessages";
 import { postgresSequenceEn as postgresSequence } from "./postgresSequence";
@@ -774,6 +775,7 @@ export default {
     },
   },
   redisGrouping,
+  redisTransfer,
   customType: {
     kinds: {
       base: "Base",
@@ -13085,6 +13087,7 @@ export default {
     supportInfoRuntimeWeb: "Web",
     supportInfoOperatingSystem: "Operating System",
     supportInfoArchitecture: "Architecture",
+    supportInfoDesktopEnvironment: "Desktop Environment",
     supportInfoUserAgent: "User-Agent",
     supportInfoDatabaseTypes: "Database Types",
     supportInfoLocalDriverVersions: "Local Driver Versions",
