@@ -36,6 +36,7 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
   const source = tab.objectSource;
   if (!connection || !source) return false;
   const { connectionId, database, sql } = tab;
+  const editorRevision = tab.objectSourceEditorRevision ?? 0;
   const schema = source.schema || tab.schema || database;
   const targetIsCurrent = () => queryStore.tabs.includes(tab) && tab.objectSource === source && tab.connectionId === connectionId && tab.database === database && (source.schema || tab.schema || database) === schema;
   let save: Awaited<ReturnType<typeof prepareObjectSourceSave>> | undefined;
@@ -101,10 +102,16 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     // Oracle accepts the DDL and then reports compilation errors with line/column
     // numbers. They used to survive only as one line of toast text; keeping them on
     // the tab lets the editor list them, jump to the offending line and hand them to AI.
-    if (error instanceof OracleRoutineWriteError && error.operation && targetIsCurrent() && tab.sql === sql) {
+    if (error instanceof OracleRoutineWriteError && error.matchesDraft && error.operation && targetIsCurrent() && tab.sql === sql && editorRevision === (tab.objectSourceEditorRevision ?? 0)) {
       const readback = error.operation.readback;
-      const messages = [...(readback?.compilerMessages ?? []), ...(readback?.packageCompanion?.compilerMessages ?? [])];
-      queryStore.setObjectSourceCompileErrors(tab.id, { name: source.name, objectType: source.objectType, messages });
+      const reported = [readback, readback?.packageCompanion].find((item) => item?.identity.owner === schema && item.identity.name === source.name && item.identity.kind === source.objectType);
+      const messages = reported?.compilerMessages ?? [];
+      if (messages.length) {
+        queryStore.setObjectSourceCompileErrors(tab.id, { name: source.name, objectType: source.objectType, editorRevision, messages });
+        // The panel already shows the exact compiler diagnostics. Keep the toast
+        // for uncertain writes and problems concerning a different package part.
+        if (error.operation.lifecycle === "terminal" && error.operation.acknowledged && reported?.state === "invalid" && reported === readback && !readback.packageCompanion?.compilerMessages.length && messages.some((message) => message.attribute === "ERROR")) return false;
+      }
     }
     const message = error && typeof error === "object" && "message" in error ? error.message : undefined;
     toast(t("objects.sourceSaveFailed", { message: message || String(error) }), 5000);

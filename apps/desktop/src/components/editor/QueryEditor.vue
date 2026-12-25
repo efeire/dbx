@@ -133,6 +133,7 @@ import { matchesShortcut } from "@/lib/editor/keyboardShortcuts";
 import { createCapsLockShiftShortcutHandler, needsCapsLockShiftGuard, type CapsLockShiftShortcutBinding } from "@/lib/editor/capsLockShiftShortcut";
 import { trimmedSelectionLayer } from "@/lib/editor/codemirrorTrimmedSelectionLayer";
 import { highlightActiveCursorLineGutter } from "@/lib/editor/codemirrorActiveLineGutter";
+import { compilerErrorGutter, setCompilerErrorLines } from "@/lib/editor/codemirrorCompilerErrors";
 import { editorClipboardLineEndingsExtension } from "@/lib/editor/editorClipboardLineEndings";
 import { applyVimConfig, isVimMappingCommand, loadVimConfig } from "@/lib/editor/vimConfig";
 import { createVimImeGuard } from "@/lib/editor/vimImeGuard";
@@ -261,6 +262,13 @@ const editorRef = ref<HTMLDivElement>();
 useQueryEditorLayout(editorRef);
 
 const view = shallowRef<EditorViewType | null>(null);
+watch(
+  [view, () => props.compilerErrorLines],
+  ([editor, lines], [, previous]) => {
+    if (editor && (lines?.length || previous?.length)) editor.dispatch({ effects: setCompilerErrorLines.of(lines ?? []) });
+  },
+  { flush: "post" },
+);
 const contextMenuOpen = ref(false);
 let contextMenuPointerCleanup: (() => void) | null = null;
 
@@ -2614,6 +2622,7 @@ const codeMirrorLifecycle = useQueryEditorCodeMirror({
         createQueryEditorLineNumberAlignmentExtension(ViewPlugin),
         currentStatementFrameExtension,
         highlightActiveCursorLineGutter(),
+        compilerErrorGutter,
         keepGuttersAttachedDuringSync(ViewPlugin),
         highlightSpecialChars(),
         initializedRuntime.historyResetComp.of(history()),

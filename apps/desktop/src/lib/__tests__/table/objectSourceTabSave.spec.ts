@@ -145,7 +145,9 @@ describe("App object source tab Save handler", () => {
     await expect(pending).resolves.toBe(false);
     expect(draft.tab.sql).toBe(draft.sql);
     expect(draft.queryStore.isTabDirty(draft.tab)).toBe(true);
-    expect(draft.toast).toHaveBeenCalledWith(expect.stringContaining("ERROR 3:12 missing identifier"), 5000);
+    expect(draft.tab.objectSourceCompileErrors?.messages).toMatchObject([{ line: 3, position: 12, text: "missing identifier", unlocated: true }]);
+    expect(draft.tab.uiState?.activeOutputView).toBe("messages");
+    expect(draft.toast).not.toHaveBeenCalled();
     expect(draft.toast).not.toHaveBeenCalledWith("objects.sourceSaved", 2000);
   });
 
