@@ -4,6 +4,7 @@ import { markQueryResultRowsRaw, markQueryResultsRowsRaw, assignDisplayedResult,
 import { createResultLifecycle } from "@/lib/query/results/resultLifecycle";
 import { csvExportMode } from "@/lib/export/csvQuoteMode";
 import { shouldReportOracleCompilationErrors } from "@/lib/query/oracleCompilationErrors";
+import { executionCompilerReport, locateCompilerMessages } from "@/lib/query/routineCompilation";
 import { hasShortDataGridSqlPage } from "@/lib/dataGrid/dataGridPagination";
 import { createQueryRequestTiming } from "@/lib/queryRequestTiming";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
@@ -2931,7 +2932,15 @@ export const useQueryStore = defineStore("query", () => {
   function setObjectSourceCompileErrors(id: string, errors: QueryTab["objectSourceCompileErrors"]) {
     const tab = tabs.value.find((candidate) => candidate.id === id);
     if (!tab) return;
-    tab.objectSourceCompileErrors = errors?.messages.length ? errors : undefined;
+    if (!errors?.messages.length) {
+      tab.objectSourceCompileErrors = undefined;
+      return;
+    }
+    const messages = errors.executionId ? errors.messages : locateCompilerMessages(tab.sql, errors.messages);
+    tab.objectSourceCompileErrors = { ...errors, messages };
+    updateTabUiState(id, { activeOutputView: "messages", resultPaneOpen: true, autoSwitchedToMessagesDuringExecution: false });
+    const first = messages.find((message) => message.attribute === "ERROR" && !message.unlocated);
+    if (first) revealEditorPosition(id, { line: first.line, column: first.position });
   }
 
   /**
@@ -6189,6 +6198,10 @@ export const useQueryStore = defineStore("query", () => {
   }
 
   function setTabSql(tab: QueryTab, sql: string, source: "replacement" | "editor" = "replacement") {
+    if (tab.sql !== sql) {
+      tab.objectSourceCompileErrors = undefined;
+      tab.objectSourceEditorRevision = (tab.objectSourceEditorRevision ?? 0) + 1;
+    }
     const changed = tab.sql !== sql && !!tab.editorBookmarks?.length && !(tab.savedSqlId && tab.sql === "" && tab.originalSql === undefined);
     // Store-driven replacements must update inactive panel/reveal positions too.
     // CodeMirror transactions already map markers and publish bookmarksChange
@@ -6199,9 +6212,6 @@ export const useQueryStore = defineStore("query", () => {
       tab.editorBookmarksDocument = sql;
     }
     if (tab.sql !== sql) tab.editorFolds = undefined;
-    if (tab.objectSource && tab.sql !== sql) {
-      tab.objectSourceEditorRevision = (tab.objectSourceEditorRevision ?? 0) + 1;
-    }
     tab.sql = sql;
     if (changed) markSqlDocumentBookmarksChanged(tab);
     else queueSqlDocumentBookmarks(tab);
@@ -8246,6 +8256,11 @@ export const useQueryStore = defineStore("query", () => {
     // The run this execution updates in place, locked before any await. Completion
     // must not write into a different run the user switched to mid-execution.
     const lockedResultRunId = tab.executingResultRunId;
+    const editorRevision = tab.objectSourceEditorRevision ?? 0;
+    const editorSource = tab.objectSource;
+    const editorSql = tab.sql;
+    const editorSchema = tab.schema;
+    let collectCompilerErrors: ((result: QueryResult) => Promise<void>) | undefined;
     options?.onExecutionStarted?.();
     const tableDataNativeSelectionBlockOwner = tab.mode === "data" ? {} : undefined;
     tab.liveQueryMessages = [];
@@ -9320,6 +9335,36 @@ export const useQueryStore = defineStore("query", () => {
           void api.closeQuerySession(executionConnectionId, executionDatabase, sessionId, txnSessionId ? undefined : executionClientSessionId, executionCatalog, txnSessionId).catch((error) => queryExecutionLog("warn", "pagination:discarded-cursor-close-failed", { traceId, error }));
         }
       };
+      if (tab.mode === "query" && !usesExternalExecutionTarget && (effectiveDbType === "oracle" || effectiveDbType === "oceanbase-oracle") && /\bcreate\b/i.test(sqlToExecute)) {
+        const isCurrentEditor = () =>
+          execution.current() === tab &&
+          !execution.cancelled() &&
+          tab.connectionId === executionConnectionId &&
+          tab.database === executionDatabase &&
+          tab.schema === editorSchema &&
+          tab.objectSource === editorSource &&
+          tab.sql === editorSql &&
+          (tab.objectSourceEditorRevision ?? 0) === editorRevision;
+        if (isCurrentEditor()) setObjectSourceCompileErrors(id, undefined);
+        collectCompilerErrors = async (result) => {
+          if (!isCurrentEditor()) return;
+          const report = await executionCompilerReport({
+            databaseType: effectiveDbType,
+            executionId,
+            document: editorSql,
+            result,
+            read: async (statement) => {
+              if (tab.autoCommit === false) {
+                if (!tab.txnSessionId || tab.txnStatus === "lost" || tab.txnStatus === "unknown") return;
+                const rows = await api.executeInManualTransaction(tab.txnSessionId, statement, executionDatabase, executionSchema, 100, undefined, undefined, undefined, undefined, executionId, 5);
+                return rows[0];
+              }
+              return api.executeQuery(executionConnectionId, executionDatabase, statement, executionSchema, executionId, { clientSessionId: executionClientSessionId, timeoutSecs: 5, maxRows: 100 });
+            },
+          });
+          if (report && isCurrentEditor() && tab.result === result) setObjectSourceCompileErrors(id, { ...report, editorRevision });
+        };
+      }
       const deferLobs = conn?.db_type === "jdbc" && (tab.mode === "query" || tab.mode === "data");
       const legacyExportSource = conn
         ? {
@@ -10139,6 +10184,9 @@ export const useQueryStore = defineStore("query", () => {
         const errorResult = toErrorResult(e);
         errorResult.sourceExecutionId = executionId;
         annotateSingleStatementErrorResult(errorResult, queryBaseSql, errorLocateContext?.databaseType, errorLocateContext?.sourceOffset, errorLocateContext?.parameterOptions, errorLocateContext?.executedSql);
+        if (collectCompilerErrors && !errorResult.sourceStatement && splitSqlStatementRanges(queryBaseSql, errorLocateContext?.databaseType, errorLocateContext?.parameterOptions).length === 1) {
+          annotateQueryResultSources([errorResult], queryBaseSql, undefined, errorLocateContext?.databaseType, errorLocateContext?.sourceOffset, errorLocateContext?.parameterOptions, errorLocateContext?.executedSql);
+        }
         const activeGroupIndex = current.activeResultIndex;
         const activeGroupResults = current.results;
         const previousDisplayedResults = [current.result, ...(current.results ?? [])];
@@ -10218,6 +10266,15 @@ export const useQueryStore = defineStore("query", () => {
         if (captureResultRun && !current.activeResultRunId) restorePendingResultRun(current, executionId);
         if (producedResult && replacedMultiResultGridKeys.length > 0 && current.results !== previousMultiResults) {
           for (const key of replacedMultiResultGridKeys) clearDataGridPendingSnapshot(key);
+        }
+        // Read only after streamed messages and the final result have been
+        // reconciled. A diagnostic failure must never replay or fail the DDL.
+        if (collectCompilerErrors && current.result?.sourceExecutionId === executionId && (current.results?.length ?? 1) <= 1) {
+          try {
+            await collectCompilerErrors(current.result);
+          } catch {
+            queryExecutionLog("warn", "compile-diagnostics:unavailable", { traceId });
+          }
         }
         queryExecutionLog("info", "finish", { traceId, elapsed: elapsed() });
       } else {

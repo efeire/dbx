@@ -105,12 +105,15 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     // Oracle accepts the DDL and then reports compilation errors with line/column
     // numbers. They used to survive only as one line of toast text; keeping them on
     // the tab lets the editor list them, jump to the offending line and hand them to AI.
-    if (error instanceof OracleRoutineWriteError && error.operation && editorIsCurrent()) {
+    if (error instanceof OracleRoutineWriteError && error.matchesDraft && error.operation && editorIsCurrent()) {
       const readback = error.operation.readback;
       const reported = [readback, readback?.packageCompanion].find((item) => item?.identity.owner === schema && item.identity.name === source.name && item.identity.kind === source.objectType);
       const messages = reported?.compilerMessages ?? [];
       if (messages.length) {
         queryStore.setObjectSourceCompileErrors(tab.id, { name: source.name, objectType: source.objectType, editorRevision, messages });
+        // The panel already shows the exact compiler diagnostics. Keep the toast
+        // for uncertain writes and problems concerning a different package part.
+        if (error.operation.lifecycle === "terminal" && error.operation.acknowledged && reported?.state === "invalid" && reported === readback && !readback.packageCompanion?.compilerMessages.length && messages.some((message) => message.attribute === "ERROR")) return false;
       }
     }
     const message = error && typeof error === "object" && "message" in error ? error.message : undefined;

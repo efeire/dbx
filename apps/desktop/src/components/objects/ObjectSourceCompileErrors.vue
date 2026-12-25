@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { AlertCircle, Sparkles, Copy, X } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
  * 以前只拼成一行 toast 闪过去。这里把它们列出来：点一条跳到出错行，右键交给 AI 修。
  */
 const props = defineProps<{
-  messages: { attribute: string; line: number; position: number; text: string }[];
+  messages: { attribute: string; line: number; position: number; text: string; unlocated?: boolean }[];
   objectName: string;
 }>();
 const emit = defineEmits<{
@@ -22,6 +22,13 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const expanded = ref(true);
 const menu = ref<{ x: number; y: number; index: number } | null>(null);
+watch(
+  () => props.messages,
+  () => {
+    expanded.value = true;
+    menu.value = null;
+  },
+);
 
 // ERROR 先于 WARNING，其余按出现位置；同一次编译里错误往往比警告更该先看。
 const ordered = computed(() =>
@@ -61,7 +68,7 @@ async function copyMessage(index: number) {
 </script>
 
 <template>
-  <aside v-if="messages.length" class="flex max-h-48 shrink-0 flex-col border-t bg-destructive/5" data-object-source-compile-errors>
+  <aside v-if="messages.length" class="flex min-h-0 max-h-full flex-col bg-destructive/5" data-object-source-compile-errors>
     <div class="flex h-7 shrink-0 items-center gap-1.5 px-2">
       <AlertCircle class="size-3.5 shrink-0 text-destructive" />
       <button type="button" class="min-w-0 flex-1 truncate text-left text-xs font-medium" :aria-expanded="expanded" @click="expanded = !expanded">
@@ -76,8 +83,9 @@ async function copyMessage(index: number) {
         <button
           type="button"
           class="flex w-full min-w-0 items-start gap-1.5 rounded px-1.5 py-1 text-left text-xs hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-          :title="t('objects.compileErrorGoTo', { line: message.line, column: message.position })"
-          @click="emit('navigate', { line: message.line, column: message.position, text: message.text })"
+          :aria-disabled="message.unlocated"
+          :title="message.unlocated ? undefined : t('objects.compileErrorGoTo', { line: message.line, column: message.position })"
+          @click="!message.unlocated && emit('navigate', { line: message.line, column: message.position, text: message.text })"
           @contextmenu.prevent="openMenu($event, message.index)"
         >
           <span class="shrink-0 tabular-nums text-muted-foreground">{{ message.line }}:{{ message.position }}</span>

@@ -3209,7 +3209,8 @@ export interface QueryTab extends ResultPayload, ResultViewState, ResultResidenc
     name: string;
     objectType: ObjectSourceKind;
     editorRevision?: number;
-    messages: { attribute: string; line: number; position: number; text: string }[];
+    executionId?: string;
+    messages: { attribute: string; line: number; position: number; text: string; unlocated?: boolean }[];
   };
   /**
    * 保存对象源码的进行态。保存要先校验、再提交 DDL、最后读回验证，每一步都是一次
