@@ -19,7 +19,8 @@ export function visibleQueryMessages(messages: QueryMessage[], report?: Report |
 
 function diagnosticSql(unit: Declaration) {
   const owner = unit.owner ? quoteOracleLiteral(unit.owner) : "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')";
-  return `SELECT ATTRIBUTE, LINE, POSITION, TEXT FROM ALL_ERRORS WHERE OWNER = ${owner} AND NAME = ${quoteOracleLiteral(unit.name)} AND TYPE = ${quoteOracleLiteral(unit.objectType.replaceAll("_", " "))} ORDER BY SEQUENCE`;
+  // The driver's row limit must not let warnings crowd out real errors.
+  return `SELECT ATTRIBUTE, LINE, POSITION, TEXT FROM ALL_ERRORS WHERE OWNER = ${owner} AND NAME = ${quoteOracleLiteral(unit.name)} AND TYPE = ${quoteOracleLiteral(unit.objectType.replaceAll("_", " "))} ORDER BY CASE WHEN ATTRIBUTE = 'ERROR' THEN 0 ELSE 1 END, SEQUENCE`;
 }
 
 // The native Oracle driver can already supply positions from the compiling session.
