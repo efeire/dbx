@@ -30,10 +30,6 @@ export function oracleCompilationHeader(sql: string) {
   return { objectType, owner, name: dictionaryName(name), start: unit.span.start, prefixStart: first.span.start, qualifiedStart: qualifiedName.span.start, nameStart: name.span.start, conditional };
 }
 
-export function oracleCompilationSourceStart(sql: string): number | null {
-  return oracleCompilationHeader(sql)?.start ?? null;
-}
-
 export function oracleDeclarationDiagnosticOffset(sql: string, message: { line: number; position: number }, detail: string, header = oracleCompilationHeader(sql)): number | null {
   if (!header) return null;
   const body = sql.slice(header.start);

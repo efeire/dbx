@@ -7,6 +7,7 @@ import { createPinia, setActivePinia } from "pinia";
 import * as api from "@/lib/backend/api";
 import { splitSqlStatementRanges } from "@/lib/sql/sqlStatementRanges";
 import { buildTabResultSnapshot } from "@/lib/query/results/resultSnapshot";
+import { firstCompilerErrorPosition } from "@/lib/query/routineCompilation";
 import { useQueryStore } from "../queryStore";
 import { useConnectionStore } from "../connectionStore";
 
@@ -343,7 +344,8 @@ describe("query execution ownership", () => {
     await store.executeTabSql(id, tab.sql);
     expect(tab.result?.messages?.[0].message).toBe(message);
     expect(tab.objectSourceCompileErrors?.messages).toContainEqual(expect.objectContaining({ line: 3, position: 3, text: "PLS-00201: missing_proc" }));
-    expect(tab.editorRevealRequest).toMatchObject({ line: 3, column: 3 });
+    expect(firstCompilerErrorPosition(tab.objectSourceCompileErrors)).toEqual({ line: 3, column: 3 });
+    expect(tab.editorRevealRequest).toBeUndefined();
     expect(tab.uiState).toMatchObject({ activeOutputView: "messages", resultPaneOpen: true });
     expect(api.executeQuery).toHaveBeenCalledWith("original", "db", expect.stringContaining("OWNER = 'APP' AND NAME = 'P_TEST' AND TYPE = 'PROCEDURE'"), undefined, expect.any(String), expect.objectContaining({ clientSessionId: expect.any(String) }));
     vi.mocked(api.executeMulti).mockResolvedValueOnce([emptyResult()]);
@@ -368,7 +370,7 @@ describe("query execution ownership", () => {
       ],
     });
     await store.executeTabSql(id, ddl, { sourceOffset: prefix.length });
-    expect(tab.editorRevealRequest).toMatchObject({ line: 491, column: 4 });
+    expect(firstCompilerErrorPosition(tab.objectSourceCompileErrors)).toEqual({ line: 491, column: 4 });
     expect(tab.objectSourceCompileErrors?.messages.map((message) => message.line)).toEqual([491, 492, 4]);
     expect(vi.mocked(api.executeQuery).mock.calls[0]?.[2]).toContain("OWNER = 'Owner' AND NAME = 'P''1'");
     store.updateSql(id, tab.sql + "\n");
@@ -380,9 +382,64 @@ describe("query execution ownership", () => {
     tab.sql = "CREATE OR REPLACE PROCEDURE P AS\nBEGIN\n  missing_proc;\nEND;";
     vi.mocked(api.executeMulti).mockRejectedValueOnce(new Error("ORA-24344: PROCEDURE APP.P was created with compilation errors:\nLine 3, column 3: PLS-00201: missing_proc"));
     await store.executeTabSql(id, tab.sql);
-    expect(tab.editorRevealRequest).toMatchObject({ line: 3, column: 3 });
+    expect(firstCompilerErrorPosition(tab.objectSourceCompileErrors)).toEqual({ line: 3, column: 3 });
     expect(tab.result?.execution_error).toBe(true);
     expect(api.executeQuery).not.toHaveBeenCalled();
+  });
+
+  it.each(["oracle", "oceanbase-oracle"] as const)("keeps %s diagnostic failures outside the user's manual transaction", async (engine) => {
+    const { store, id, tab } = setupSql(engine);
+    tab.autoCommit = false;
+    tab.sql = "CREATE OR REPLACE PROCEDURE APP.P AS BEGIN NULL; END;";
+    const message = "The execution is complete, but with warnings";
+    vi.mocked(api.beginManualTransaction).mockResolvedValue("txn");
+    vi.mocked(api.executeInManualTransaction).mockResolvedValueOnce([{ ...emptyResult(), messages: [{ severity: "INFO", message }] }]);
+    vi.mocked(api.executeQuery).mockRejectedValueOnce(new Error("no dictionary access"));
+    await store.executeTabSql(id, tab.sql);
+    expect(api.executeInManualTransaction).toHaveBeenCalledTimes(1);
+    expect(api.executeQuery).toHaveBeenCalledWith("original", "db", expect.stringContaining("OWNER = 'APP'"), undefined, expect.any(String), expect.objectContaining({ clientSessionId: undefined }));
+    expect(tab.txnSessionId).toBe("txn");
+    expect(tab.result?.messages?.[0].message).toBe(message);
+    expect(tab.objectSourceCompileErrors).toBeUndefined();
+  });
+
+  it("does not substitute a different session's current schema for an unqualified manual DDL", async () => {
+    const { store, id, tab } = setupSql("oracle");
+    tab.autoCommit = false;
+    tab.sql = "CREATE OR REPLACE PROCEDURE P AS BEGIN NULL; END;";
+    vi.mocked(api.beginManualTransaction).mockResolvedValue("txn");
+    vi.mocked(api.executeInManualTransaction).mockResolvedValueOnce([{ ...emptyResult(), messages: [{ severity: "INFO", message: "The execution is complete, but with warnings" }] }]);
+    await store.executeTabSql(id, tab.sql);
+    expect(api.executeInManualTransaction).toHaveBeenCalledTimes(1);
+    expect(api.executeQuery).not.toHaveBeenCalled();
+    expect(tab.objectSourceCompileErrors).toBeUndefined();
+  });
+
+  it.each(["failed", "acknowledged"])("retains a completed DDL result when diagnostic cancellation is %s", async (outcome) => {
+    const { store, id, tab } = setupSql("oceanbase-oracle");
+    tab.sql = "CREATE PROCEDURE APP.P AS BEGIN NULL; END;";
+    const started = deferred<void>();
+    const read = deferred<Awaited<ReturnType<typeof api.executeQuery>>>();
+    const message = "The execution is complete, but with warnings";
+    vi.mocked(api.executeMulti).mockResolvedValueOnce([{ ...emptyResult(), messages: [{ severity: "INFO", message }] }]);
+    vi.mocked(api.executeQuery).mockImplementationOnce(() => {
+      started.resolve();
+      return read.promise;
+    });
+    if (outcome === "failed") vi.mocked(api.cancelQuery).mockRejectedValueOnce(new Error("cancel failed"));
+    else vi.mocked(api.cancelQuery).mockResolvedValueOnce(true);
+    const running = store.executeTabSql(id, tab.sql);
+    await started.promise;
+    const completed = tab.result;
+    await store.cancelTabExecution(id);
+    await vi.advanceTimersByTimeAsync(2100);
+    read.resolve({ ...emptyResult(), columns: ["ATTRIBUTE", "LINE", "POSITION", "TEXT"], rows: [["ERROR", 1, 1, "late error"]] });
+    await running;
+    expect(api.cancelQuery).toHaveBeenCalledTimes(1);
+    expect(tab.result).toBe(completed);
+    expect(tab.result?.messages?.[0].message).toBe(message);
+    expect(tab.objectSourceCompileErrors).toBeUndefined();
+    expect(tab.isExecuting).toBe(false);
   });
 
   it("keeps the original result if a diagnostic read fails and never replays DDL", async () => {

@@ -1,4 +1,4 @@
-import { quoteOracleLiteral } from "@/lib/database/oracleInvalidObjects";
+import { buildOracleObjectErrorsSql } from "@/lib/database/oracleInvalidObjects";
 import { queryResultMessages } from "@/lib/query/queryResultMessages";
 import { sqlErrorMessageText } from "@/lib/sql/errorPosition";
 import { oracleCompilationHeader, oracleDeclarationDiagnosticOffset } from "@/lib/table/routineSourceDiagnosticOffset";
@@ -6,10 +6,14 @@ import type { DatabaseType, QueryMessage, QueryResult, QueryTab } from "@/types/
 
 type Report = NonNullable<QueryTab["objectSourceCompileErrors"]>;
 type Message = Report["messages"][number];
-type Declaration = NonNullable<ReturnType<typeof oracleCompilationHeader>>;
 
 function genericWarning(text: string): boolean {
   return /^(?:The execution is complete, but with warnings|(?:ORA|OBE)-24344: success with compilation error)\.?$/i.test(text.trim());
+}
+
+export function firstCompilerErrorPosition(report: Report | undefined) {
+  const first = report?.messages.find((message) => message.attribute === "ERROR" && !message.unlocated);
+  return first && { line: first.line, column: first.position };
 }
 
 export function visibleQueryMessages(messages: QueryMessage[], report?: Report | null) {
@@ -17,15 +21,12 @@ export function visibleQueryMessages(messages: QueryMessage[], report?: Report |
   return messages.filter((item) => !genericWarning(item.message) || item.detail || item.hint);
 }
 
-function diagnosticSql(unit: Declaration) {
-  const owner = unit.owner ? quoteOracleLiteral(unit.owner) : "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')";
-  // The driver's row limit must not let warnings crowd out real errors.
-  return `SELECT ATTRIBUTE, LINE, POSITION, TEXT FROM ALL_ERRORS WHERE OWNER = ${owner} AND NAME = ${quoteOracleLiteral(unit.name)} AND TYPE = ${quoteOracleLiteral(unit.objectType.replaceAll("_", " "))} ORDER BY CASE WHEN ATTRIBUTE = 'ERROR' THEN 0 ELSE 1 END, SEQUENCE`;
+export function isOracleCompilationError(text: string): boolean {
+  return /(?:ORA|OBE)-24344\b/i.test(text);
 }
 
 // The native Oracle driver can already supply positions from the compiling session.
 function driverDiagnostics(text: string): Message[] {
-  if (!/(?:ORA|OBE)-24344\b/i.test(text)) return [];
   return Array.from(text.matchAll(/^\s*Line (\d+), column (\d+):[ \t]*(.+)$/gim), ([, line, column, detail]) => ({ attribute: "ERROR", line: Number(line), position: Number(column), text: detail.trim() }));
 }
 
@@ -51,7 +52,7 @@ export function locateCompilerMessages(document: string, messages: Message[], st
   return located.sort((a, b) => Number(b.attribute === "ERROR") - Number(a.attribute === "ERROR") || a.line - b.line || a.position - b.position);
 }
 
-export async function executionCompilerReport(input: { databaseType: DatabaseType; executionId: string; document: string; result: QueryResult; read: (sql: string) => Promise<QueryResult | undefined> }): Promise<Report | undefined> {
+export async function executionCompilerReport(input: { databaseType: DatabaseType; executionId: string; document: string; result: QueryResult; manualTransaction?: { schema?: string }; read: (sql: string) => Promise<QueryResult | undefined> }): Promise<Report | undefined> {
   const { databaseType, executionId, document, result, read } = input;
   const statement = result.sourceStatement;
   if (!statement || (result.executedStatement && result.executedStatement !== statement)) return;
@@ -64,13 +65,17 @@ export async function executionCompilerReport(input: { databaseType: DatabaseTyp
     : queryResultMessages(result)
         .map((item) => item.message)
         .join("\n");
-  let messages = driverDiagnostics(text);
+  const compilationError = isOracleCompilationError(text);
+  let messages = compilationError ? driverDiagnostics(text) : [];
   if (!messages.length) {
     // Never read stale object errors for a rejected statement. Some JDBC
     // versions return the warning as INFO, others omit it altogether.
-    if (result.execution_error && !/(?:ORA|OBE)-24344\b/i.test(text)) return;
-    if (!result.execution_error && databaseType !== "oceanbase-oracle" && !/(?:ORA|OBE)-24344\b|with warnings|compilation error/i.test(text)) return;
-    messages = readDiagnostics(await read(diagnosticSql(unit)));
+    if (!compilationError && (result.execution_error || (databaseType !== "oceanbase-oracle" && !/with warnings|compilation error/i.test(text)))) return;
+    const owner = unit.owner ?? input.manualTransaction?.schema;
+    // An independent read cannot infer the transaction's CURRENT_SCHEMA.
+    if (input.manualTransaction && !owner) return;
+    const sql = buildOracleObjectErrorsSql(owner, { name: unit.name, type: unit.objectType.replaceAll("_", " ") }, "diagnostics");
+    messages = readDiagnostics(await read(sql));
   }
   if (!messages.some((message) => message.attribute === "ERROR")) return;
   return { executionId, objectType: unit.objectType, name: unit.name, messages: locateCompilerMessages(document, messages, statement, from) };

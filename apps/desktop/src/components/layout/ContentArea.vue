@@ -12,7 +12,7 @@ import { graphAdapterForDatabase } from "@/lib/graph/graphAdapters";
 import { queryResultMessages } from "@/lib/query/queryResultMessages";
 import { isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import { currentCompilerReport, hasFocusableQueryResult, hasQueryOutput as tabHasQueryOutput } from "@/lib/query/queryOutput";
-import { visibleQueryMessages } from "@/lib/query/routineCompilation";
+import { firstCompilerErrorPosition, visibleQueryMessages } from "@/lib/query/routineCompilation";
 import { isBatchResultIncomplete } from "@/lib/query/queryPaginationResult";
 import { batchResultInsertRequest } from "@/lib/query/queryResultBatchInsert";
 import { batchSqlRecoveryState, type BatchSqlRecoveryAction } from "@/lib/query/batchSqlRecovery";
@@ -1733,11 +1733,15 @@ watch(
           } else if (executionCompletion) {
             return;
           }
-          // The compiler's declaration-relative location was already revealed.
-          // A second generic error/viewport restore would move the cursor back.
-          if (objectSourceCompileErrors.value?.executionId && objectSourceCompileErrors.value.executionId === result?.sourceExecutionId) return;
-          if (error) {
-            if (!completion || completion.revoked || !completion.executionId || result.sourceExecutionId !== completion.executionId || props.activeTab.sql !== completion.sql || props.activeTab.result !== result) return;
+          const report = objectSourceCompileErrors.value;
+          const compilation = report?.executionId && report.executionId === result?.sourceExecutionId;
+          if (error || compilation) {
+            if (!completion || completion.revoked || !completion.executionId || result?.sourceExecutionId !== completion.executionId || props.activeTab.sql !== completion.sql || props.activeTab.result !== result) return;
+            if (compilation) {
+              const first = firstCompilerErrorPosition(report);
+              if (first) revealCompileError(first);
+              return;
+            }
             const mapped = sqlErrorEditorOffset(activeResultErrorOffsetOptions());
             if (mapped) completion.editor?.scrollCursorIntoView?.(mapped.offset);
           } else {
@@ -3556,6 +3560,7 @@ defineExpose({
                 v-if="objectSourceCompileErrors"
                 :messages="objectSourceCompileErrors.messages"
                 :object-name="objectSourceCompileErrors.name"
+                :write-acknowledged="!objectSourceCompileErrors.executionId"
                 @navigate="revealCompileError"
                 @fix-with-ai="(instruction) => emit('fixWithAi', activeTab.id, instruction)"
                 @dismiss="dismissCompilerErrors"

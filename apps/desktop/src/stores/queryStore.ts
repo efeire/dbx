@@ -4,7 +4,7 @@ import { markQueryResultRowsRaw, markQueryResultsRowsRaw, assignDisplayedResult,
 import { createResultLifecycle } from "@/lib/query/results/resultLifecycle";
 import { csvExportMode } from "@/lib/export/csvQuoteMode";
 import { shouldReportOracleCompilationErrors } from "@/lib/query/oracleCompilationErrors";
-import { executionCompilerReport, locateCompilerMessages } from "@/lib/query/routineCompilation";
+import { executionCompilerReport, firstCompilerErrorPosition, isOracleCompilationError, locateCompilerMessages } from "@/lib/query/routineCompilation";
 import { hasShortDataGridSqlPage } from "@/lib/dataGrid/dataGridPagination";
 import { createQueryRequestTiming } from "@/lib/queryRequestTiming";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
@@ -609,13 +609,14 @@ function annotateQueryResultSources(results: QueryResult[], sql: string, databas
  *
  * The core returns per-statement error results for batches, but a
  * single-statement failure aborts the whole execute-multi command, leaving the
- * frontend to synthesize the error result here. Only annotated when the error
- * actually carries a position — either typed (PostgreSQL) or parseable from the
- * message text (Oracle's Agent offset) — and the submission is a single statement
- * (a multi-statement thrown error's position cannot be attributed to one statement).
+ * frontend to synthesize the error result here. Oracle compilation errors
+ * can also supply positions later via the dictionary. In all cases require
+ * a single statement so we know which source the positions belong to.
  */
 function annotateSingleStatementErrorResult(errorResult: QueryResult, sourceSql: string, databaseType: DatabaseType | undefined, sourceOffset: number | undefined, parameterOptions: SqlParameterOptions | undefined, executedSql: string | undefined): void {
-  if (!errorResult.error?.errorPosition && !sqlErrorHasMessagePosition(sqlErrorMessageText(errorResult))) return;
+  const text = sqlErrorMessageText(errorResult);
+  const compilationError = (databaseType === "oracle" || databaseType === "oceanbase-oracle") && isOracleCompilationError(text);
+  if (!compilationError && !errorResult.error?.errorPosition && !sqlErrorHasMessagePosition(text)) return;
   if (splitSqlStatementRanges(sourceSql, databaseType, parameterOptions).length !== 1) return;
   annotateQueryResultSources([errorResult], sourceSql, undefined, databaseType, sourceOffset, parameterOptions, executedSql);
 }
@@ -2950,8 +2951,11 @@ export const useQueryStore = defineStore("query", () => {
     const messages = errors.executionId ? errors.messages : locateCompilerMessages(tab.sql, errors.messages);
     tab.objectSourceCompileErrors = { ...errors, messages };
     updateTabUiState(id, { activeOutputView: "messages", resultPaneOpen: true, autoSwitchedToMessagesDuringExecution: false });
-    const first = messages.find((message) => message.attribute === "ERROR" && !message.unlocated);
-    if (first) revealEditorPosition(id, { line: first.line, column: first.position });
+    // Executions use ContentArea's focus tracking. A source save has no execution.
+    if (!errors.executionId && activeTabId.value === id) {
+      const first = firstCompilerErrorPosition(tab.objectSourceCompileErrors);
+      if (first) revealEditorPosition(id, first);
+    }
   }
 
   /**
@@ -9353,6 +9357,7 @@ export const useQueryStore = defineStore("query", () => {
         }
       };
       if (tab.mode === "query" && !usesExternalExecutionTarget && (effectiveDbType === "oracle" || effectiveDbType === "oceanbase-oracle") && /\bcreate\b/i.test(sqlToExecute)) {
+        const manualTransaction = tab.autoCommit === false ? { schema: executionSchema } : undefined;
         const isCurrentEditor = () =>
           execution.current() === tab &&
           !execution.cancelled() &&
@@ -9370,14 +9375,9 @@ export const useQueryStore = defineStore("query", () => {
             executionId,
             document: editorSql,
             result,
-            read: async (statement) => {
-              if (tab.autoCommit === false) {
-                if (!tab.txnSessionId || tab.txnStatus === "lost" || tab.txnStatus === "unknown") return;
-                const rows = await api.executeInManualTransaction(tab.txnSessionId, statement, executionDatabase, executionSchema, 100, undefined, undefined, undefined, undefined, executionId, 5);
-                return rows[0];
-              }
-              return api.executeQuery(executionConnectionId, executionDatabase, statement, executionSchema, executionId, { clientSessionId: executionClientSessionId, timeoutSecs: 5, maxRows: 100 });
-            },
+            manualTransaction,
+            // A failed statement on the manual session would roll back the user's transaction.
+            read: (statement) => api.executeQuery(executionConnectionId, executionDatabase, statement, executionSchema, executionId, { clientSessionId: manualTransaction ? undefined : executionClientSessionId, timeoutSecs: 5, maxRows: 100 }),
           });
           if (report && isCurrentEditor() && tab.result === result) setObjectSourceCompileErrors(id, { ...report, editorRevision });
         };
@@ -10281,9 +10281,6 @@ export const useQueryStore = defineStore("query", () => {
         const errorResult = toErrorResult(e);
         errorResult.sourceExecutionId = executionId;
         annotateSingleStatementErrorResult(errorResult, queryBaseSql, errorLocateContext?.databaseType, errorLocateContext?.sourceOffset, errorLocateContext?.parameterOptions, errorLocateContext?.executedSql);
-        if (collectCompilerErrors && !errorResult.sourceStatement && splitSqlStatementRanges(queryBaseSql, errorLocateContext?.databaseType, errorLocateContext?.parameterOptions).length === 1) {
-          annotateQueryResultSources([errorResult], queryBaseSql, undefined, errorLocateContext?.databaseType, errorLocateContext?.sourceOffset, errorLocateContext?.parameterOptions, errorLocateContext?.executedSql);
-        }
         const activeGroupIndex = current.activeResultIndex;
         const activeGroupResults = current.results;
         const previousDisplayedResults = [current.result, ...(current.results ?? [])];
@@ -10367,6 +10364,7 @@ export const useQueryStore = defineStore("query", () => {
         // Read only after streamed messages and the final result have been
         // reconciled. A diagnostic failure must never replay or fail the DDL.
         if (collectCompilerErrors && current.result?.sourceExecutionId === executionId && (current.results?.length ?? 1) <= 1) {
+          execution.resultFinalized = true;
           try {
             await collectCompilerErrors(current.result);
           } catch {
