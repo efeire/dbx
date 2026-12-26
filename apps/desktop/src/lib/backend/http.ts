@@ -1308,8 +1308,8 @@ export async function deleteSavedSqlFolder(id: string): Promise<void> {
   return del(`/api/saved-sql/folders/${encodeURIComponent(id)}`);
 }
 
-export async function saveSavedSqlFile(file: SavedSqlFile): Promise<SavedSqlFile> {
-  return post("/api/saved-sql", file);
+export async function saveSavedSqlFile(file: SavedSqlFile, restore = false): Promise<SavedSqlFile> {
+  return post(restore ? "/api/saved-sql?restore=true" : "/api/saved-sql", file);
 }
 
 export async function updateSavedSqlTargets(updates: SavedSqlTargetUpdate[]): Promise<(string | null)[]> {
@@ -1320,8 +1320,13 @@ export async function saveDefaultQueryContent(id: string, sql: string, updatedAt
   return post(`/api/saved-sql/${encodeURIComponent(id)}/default-content`, { sql, updatedAt });
 }
 
-export async function deleteSavedSqlFile(id: string): Promise<void> {
-  return del(`/api/saved-sql/${encodeURIComponent(id)}`);
+export async function deleteSavedSqlFile(id: string, undoSnapshot = false): Promise<SavedSqlFile | null> {
+  const url = `/api/saved-sql/${encodeURIComponent(id)}`;
+  return del(undoSnapshot ? `${url}?undoSnapshot=true` : url);
+}
+
+export async function restoreSavedSqlFileLocation(id: string, fromFolderId: string | undefined, toFolderId: string | undefined, orderIndex: number): Promise<void> {
+  return post(`/api/saved-sql/${encodeURIComponent(id)}/restore-location`, { fromFolderId, toFolderId, orderIndex });
 }
 
 export async function savedSqlStorageDir(): Promise<string> {
@@ -1366,6 +1371,10 @@ export async function syncSavedSqlDirectory(_request: SavedSqlSyncRequest): Prom
 
 export async function listDatabases(connectionId: string): Promise<DatabaseInfo[]> {
   return get(`/api/schema/databases?${qs({ connection_id: connectionId })}`);
+}
+
+export async function listSqlServerSidebarDatabases(connectionId: string): Promise<DatabaseInfo[] | null> {
+  return get(`/api/schema/sqlserver/sidebar-databases?${qs({ connection_id: connectionId })}`);
 }
 
 export async function listDatabaseMetadata(connectionId: string): Promise<DatabaseInfo[]> {
@@ -1428,7 +1437,20 @@ export async function listSchemas(connectionId: string, database: string, applyV
 }
 
 export async function listSchemaInfos(connectionId: string, database: string, showSystemSchemas?: boolean): Promise<SchemaInfo[]> {
-  return get(`/api/schema/schema-infos?${qs({ connection_id: connectionId, database, show_system_schemas: showSystemSchemas })}`);
+  // Web backends before 0.6.85 have no /api/schema/schema-infos route, and the
+  // /api router is nested above the static SPA fallback: a disk dist answers
+  // 404 + index.html, an embedded dist answers 200 text/html + index.html. Both
+  // mean "endpoint missing", so fall back to the names-only route instead of
+  // failing the sidebar; any other error (500/422/401/network) still propagates.
+  const response = await fetch(apiUrl(`/api/schema/schema-infos?${qs({ connection_id: connectionId, database, show_system_schemas: showSystemSchemas })}`));
+  if (response.ok) {
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!contentType.includes("text/html")) return response.json();
+  } else if (response.status !== 404) {
+    throw await backendResponseError(response);
+  }
+  const schemas = await listSchemas(connectionId, database, false, showSystemSchemas);
+  return schemas.map((name) => ({ name, comment: null }));
 }
 
 export async function listTables(
@@ -4186,7 +4208,8 @@ async function startWebDataExport(kind: WebDataExportKind, request: TableExportR
     const { generation } = await accepted;
     return await new Promise<TableExportProgress>((resolve, reject) => {
       let settled = false;
-      const eventSource = new EventSource(apiUrl(`${base}/progress/${id}`));
+      const suffix = `${id}?generation=${encodeURIComponent(generation)}`;
+      const eventSource = new EventSource(apiUrl(`${base}/progress/${suffix}`));
 
       const finish = (callback: () => void) => {
         if (settled) return;
@@ -4206,7 +4229,7 @@ async function startWebDataExport(kind: WebDataExportKind, request: TableExportR
           } else if (progress.status === "Done") {
             finish(() => {
               const download = document.createElement("a");
-              download.href = apiUrl(`${base}/download/${id}?generation=${encodeURIComponent(generation)}`);
+              download.href = apiUrl(`${base}/download/${suffix}`);
               download.click();
               resolve(progress);
             });

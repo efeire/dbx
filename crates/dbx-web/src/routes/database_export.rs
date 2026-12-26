@@ -258,7 +258,7 @@ pub async fn database_export_progress(
     Path(export_id): Path<String>,
     Query(download): Query<DownloadGeneration>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, AppError> {
-    let rx = state.download_jobs.database_progress(&export_id, download.generation)?;
+    let rx = state.download_jobs.subscribe(ExportKind::Database, &export_id, Some(download.generation))?;
     Ok(Sse::new(export_progress_stream(rx)).keep_alive(KeepAlive::default()))
 }
 
@@ -486,6 +486,7 @@ mod progress_tests {
 mod tests {
     use super::{
         should_host_snapshot_for_request, should_log_snapshot_rollback_error, snapshot_error_is_nonrecoverable,
+        ExportKind,
     };
     use dbx_core::models::connection::DatabaseType;
 
@@ -494,7 +495,7 @@ mod tests {
         export_id: &str,
         generation: uuid::Uuid,
     ) -> super::ExportProgress {
-        let mut progress = state.download_jobs.database_progress(export_id, generation).unwrap();
+        let mut progress = state.download_jobs.subscribe(ExportKind::Database, export_id, Some(generation)).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let json = progress.borrow_and_update().clone();
